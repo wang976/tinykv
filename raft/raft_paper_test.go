@@ -34,9 +34,12 @@ import (
 	pb "github.com/pingcap-incubator/tinykv/proto/pkg/eraftpb"
 )
 
+// 任期单调递增：节点收到任期更大的消息时，必须把本地 Term 更新为更大的值；如果本地是 candidate 或 leader，还必须立刻降级为 follower。
 func TestFollowerUpdateTermFromMessage2AA(t *testing.T) {
 	testUpdateTermFromMessage(t, StateFollower)
 }
+
+// 验证 becomeFollwer 以及消息处理逻辑是否正确实现: 收到更大任期消息, 更新本地任期, 并降级为 Follwer.
 func TestCandidateUpdateTermFromMessage2AA(t *testing.T) {
 	testUpdateTermFromMessage(t, StateCandidate)
 }
@@ -150,6 +153,7 @@ func testNonleaderStartElection(t *testing.T, state StateType) {
 	if !r.votes[r.id] {
 		t.Errorf("vote for self = false, want true")
 	}
+	// 最后检查发生出去的消息: 应该分别发送给节点2和3, 并且消息任期为2.
 	msgs := r.readMessages()
 	sort.Sort(messageSlice(msgs))
 	wmsgs := []pb.Message{
@@ -201,6 +205,8 @@ func TestLeaderElectionInOneRoundRPC2AA(t *testing.T) {
 		if g := r.Term; g != 1 {
 			t.Errorf("#%d: term = %d, want %d", i, g, 1)
 		}
+
+		DEPrintf("%d passed ----------------\n", i)
 	}
 }
 
@@ -221,6 +227,7 @@ func TestFollowerVote2AA(t *testing.T) {
 		{2, 1, true},
 	}
 	for i, tt := range tests {
+		DEPrintf("-------begin %d--------\n", i)
 		r := newTestRaft(1, []uint64{1, 2, 3}, 10, 1, NewMemoryStorage())
 		r.Term = 1
 		r.Vote = tt.vote
