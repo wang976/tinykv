@@ -53,12 +53,27 @@ type RaftLog struct {
 // 它将日志恢复到刚提交并应用最新快照时的状态。
 func newLog(storage Storage) *RaftLog {
 	// Your Code Here (2A).
+	lidx, _ := storage.LastIndex()
+	if lidx == 0 {
+		// 全新
+		return &RaftLog{
+			storage:   storage,
+			committed: 0,
+			applied:   0,
+			stabled:   0,
+			entries:   []pb.Entry{},
+		}
+	}
+
+	// 从历史恢复. committed 是否是 hardstate.committed?
+	fidx, _ := storage.FirstIndex()
+	ents, _ := storage.Entries(fidx, lidx+1)
 	return &RaftLog{
 		storage:   storage,
-		committed: 0,
-		applied:   0,
-		stabled:   0,
-		entries:   []pb.Entry{},
+		committed: fidx - 1,
+		applied:   fidx - 1,
+		stabled:   lidx,
+		entries:   ents,
 	}
 }
 
@@ -73,29 +88,80 @@ func (l *RaftLog) maybeCompact() {
 // 注意：这是需要实现的测试桩函数之一。
 func (l *RaftLog) allEntries() []pb.Entry {
 	// Your Code Here (2A).
-	return nil
+	return l.entries
 }
 
 // unstableEntries 返回所有尚未持久化的日志条目。
 func (l *RaftLog) unstableEntries() []pb.Entry {
 	// Your Code Here (2A).
-	return nil
+	// 即 stable 之后的日志(不含 stable)
+	// DLPrintf("applied = %d; commited = %d\n", l.applied, l.committed)
+
+	// 即 stabled 之后的
+	baseidx, err := l.storage.FirstIndex()
+	if err != nil {
+		return nil
+	}
+	// baseidx-- // 此时为占位符索引
+
+	DLPrintf("unstableEntries() print log: ")
+	for _, e := range l.entries {
+		DLPrintf("[T=%d, I=%d]  ", e.Term, e.Index)
+	}
+	DLPrintf("\n")
+
+	// DLPrintf("Raftlog len=%d, stabled=%d, baseidx=%d\n", len(l.entries), l.stabled, baseidx)
+
+	if l.stabled < baseidx {
+		return l.allEntries()
+	}
+
+	// 不包括 stable
+	return l.entries[l.stabled+1-baseidx:]
 }
 
 // nextEnts 返回所有已提交但尚未应用的日志条目。
 func (l *RaftLog) nextEnts() (ents []pb.Entry) {
 	// Your Code Here (2A).
-	return nil
+	// (applied, committed]
+	baseidx, err := l.storage.FirstIndex()
+	if err != nil {
+		return nil
+	}
+	// baseidx-- // 此时为占位符索引
+
+	apply := l.applied - baseidx
+	commit := l.committed - baseidx
+	return l.entries[apply+1 : commit+1]
 }
 
 // LastIndex 返回最后一条日志的索引。
 func (l *RaftLog) LastIndex() uint64 {
 	// Your Code Here (2A).
-	return 0
+	baseidx, err := l.storage.FirstIndex()
+	if err != nil {
+		return 0
+	}
+	baseidx--
+	return baseidx + uint64(len(l.entries)) // 不需 -1, 因为没有哨兵
 }
 
 // Term 返回给定索引处日志条目的任期。
 func (l *RaftLog) Term(i uint64) (uint64, error) {
 	// Your Code Here (2A).
-	return 0, nil
+	// 区分 storage 和 内存中的日志
+	baseidx, err := l.storage.FirstIndex()
+	if err != nil {
+		return 0, ErrUnavailable
+	}
+	// baseidx-- // 哨兵所在索引
+	if i > l.LastIndex() || i < baseidx-1 {
+		return 0, ErrSnapOutOfDate
+	}
+
+	if i == baseidx-1 {
+		return l.storage.Term(i)
+	}
+
+	return l.entries[i-baseidx].Term, nil
 }

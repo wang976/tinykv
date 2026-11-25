@@ -183,10 +183,13 @@ func newRaft(c *Config) *Raft {
 		prs[p] = nil
 	}
 
+	// 从 HardState 恢复 Term, Vote, Commit
+	hardstate, _, _ := c.Storage.InitialState()
+
 	return &Raft{
 		id:               c.ID,
-		Term:             0,
-		Vote:             None,
+		Term:             hardstate.Term,
+		Vote:             hardstate.Vote,
 		RaftLog:          raftlog,
 		Prs:              prs,
 		State:            StateFollower,
@@ -202,6 +205,7 @@ func newRaft(c *Config) *Raft {
 // sendAppend 向指定节点发送追加日志的 RPC，其中包含新条目（如果有）
 // 和当前已提交索引。如果发送了消息，则返回 true。
 func (r *Raft) sendAppend(to uint64) bool {
+	DLPrintf("-> sendAppend 给 %d 发生追加日志\n", to)
 	// Your Code Here (2A).
 	msg := pb.Message{
 		MsgType: pb.MessageType_MsgAppend,
@@ -210,6 +214,31 @@ func (r *Raft) sendAppend(to uint64) bool {
 		Term:    r.Term,
 	}
 
+	// DLPrintf("begin sendAppend 1\n")
+	// 添加需要发送的日志
+	msg.Index = r.Prs[to].Next - 1 // prevLogIndex: 新日志前面哪个日志条目的索引
+	// msg.LogTerm = r.RaftLog.entries[msg.Index].Term // prevLogTerm:  新日志前面哪个日志条目的任期
+	term, err := r.RaftLog.Term(msg.Index) // prevLogTerm:  新日志前面哪个日志条目的任期
+	if err != nil {
+		DLPrintf("-> Term() 函数错误\n")
+		return false
+	}
+	msg.LogTerm = term
+
+	// DLPrintf("begin sendAppend 2\n")
+
+	// index 是正确的, 但 r.RaftLog.entries 中不是全部元素
+	baseidx, _ := r.RaftLog.storage.FirstIndex()
+	// for i, _ := range r.RaftLog.entries[r.Prs[to].Next-baseidx:] {
+	// 	msg.Entries = append(msg.Entries, &ety)  // 会重复使用同一个 ety 变量
+	// }
+	for i := r.Prs[to].Next - baseidx; i < uint64(len(r.RaftLog.entries)); i++ {
+		msg.Entries = append(msg.Entries, &r.RaftLog.entries[i])
+	}
+
+	msg.Commit = r.RaftLog.committed
+
+	DLPrintf("-> sendAppend %d 向 %d 发送追加日志信息 len = %d\n", r.id, to, len(msg.Entries))
 	r.msgs = append(r.msgs, msg)
 	return true
 }
@@ -217,6 +246,7 @@ func (r *Raft) sendAppend(to uint64) bool {
 // sendHeartbeat 向指定节点发送心跳 RPC。
 // -> 放在哪里? tick() 中?
 func (r *Raft) sendHeartbeat(to uint64) {
+	DEPrintf("sendHeartbeat: %d[%s] 向 %d 发送心跳\n", r.id, r.State, to)
 	// Your Code Here (2A).
 	// 先生成 MsgBeat 再有 MsgHeartbeat. 类似 MsgHub.
 	msg := pb.Message{
@@ -232,11 +262,15 @@ func (r *Raft) sendHeartbeat(to uint64) {
 // add: 发生请求投票 RPC
 func (r *Raft) sendRequestVote(to uint64) {
 	DEPrintf("%d 构造发送给 %d 的请求投票信息\n", r.id, to)
+	lastIndex := r.RaftLog.LastIndex()
+	lterm, _ := r.RaftLog.Term(lastIndex)
 	msg := pb.Message{
 		MsgType: pb.MessageType_MsgRequestVote,
 		To:      to,
 		From:    r.id,
 		Term:    r.Term,
+		LogTerm: lterm,
+		Index:   lastIndex,
 	}
 
 	r.msgs = append(r.msgs, msg)
@@ -326,13 +360,19 @@ func (r *Raft) becomeCandidate() {
 			}
 		}
 
-		DEPrintf("%d 得到的票数为: %d\n", r.id, count)
+		// DEPrintf("%d 得到的票数为: %d\n", r.id, count)
 
 		if count > len(r.Prs)/2 {
 			r.becomeLeader()
 		}
 
-		DEPrintf("%d(T=%d) 成为候选者, 准备发起投票\n", r.id, r.Term)
+		DEPrintf("%d(T=%d) 成为候选者, 给自己投了一票并准备发起投票\n", r.id, r.Term)
+
+		DLPrintf("节点 %d 的日志是:", r.id)
+		for _, e := range r.RaftLog.entries {
+			DLPrintf("[T=%d, I=%d]  ", e.Term, e.Index)
+		}
+		DLPrintf("\n")
 	}
 }
 
@@ -356,6 +396,7 @@ func (r *Raft) becomeLeader() {
 		EntryType: 0,
 		Term:      r.Term,
 		Index:     oidx + 1,
+		Data:      nil,
 	}
 	// 这里可能有问题
 	r.RaftLog.entries = append(r.RaftLog.entries, ety)
@@ -364,10 +405,41 @@ func (r *Raft) becomeLeader() {
 	r.Lead = r.id
 	r.heartbeatElapsed = 0
 
+	for id := range r.Prs {
+		np := Progress{}
+
+		if id != r.id {
+			np.Match = 0
+			np.Next = r.RaftLog.LastIndex()
+			r.Prs[id] = &np
+			DLPrintf("初始化 %d 的 Match= %d, Next = %d\n", id, np.Match, np.Next)
+		} else {
+			np.Match = r.RaftLog.LastIndex()
+			np.Next = np.Match + 1
+			r.Prs[id] = &np
+		}
+
+	}
+
+	DLPrintf("初始化 %d 的 RaftLog.commited = %d\n", r.id, r.RaftLog.committed)
+
+	DLPrintf("节点 %d 的日志是:", r.id)
+	for _, e := range r.RaftLog.entries {
+		DLPrintf("[T=%d, I=%d]  ", e.Term, e.Index)
+	}
+	DLPrintf("\n")
+
 	// 清空投票信息. err: 任期变化才清空
 	// r.Vote = None
 
 	// 这里也要发生心跳吗
+	// 立即广播 AppendEntries
+	for to := range r.Prs {
+		if to != r.id {
+			r.sendAppend(to)
+		}
+	}
+
 }
 
 // Step 是消息处理的入口；需要处理哪些消息，
@@ -401,6 +473,18 @@ func (r *Raft) Step(m pb.Message) error {
 		// 跟随者处理日志追加
 		if m.MsgType == pb.MessageType_MsgAppend {
 			r.handleAppendEntries(m)
+		}
+
+		// 跟随者处理上层发生的日志: 转发给领导者
+		if m.MsgType == pb.MessageType_MsgPropose && r.Lead != 0 {
+			msg := pb.Message{
+				MsgType: pb.MessageType_MsgPropose,
+				From:    r.id,
+				To:      r.Lead,
+				Entries: m.Entries,
+			}
+
+			r.msgs = append(r.msgs, msg)
 		}
 	case StateCandidate:
 
@@ -443,14 +527,13 @@ func (r *Raft) Step(m pb.Message) error {
 		if m.MsgType == pb.MessageType_MsgBeat {
 			for id := range r.Prs {
 				if id != r.id {
-					DEPrintf("%s %d 向 %d 发送心跳\n", r.State, r.id, id)
 					r.sendHeartbeat(id)
 				}
 			}
 		}
 
-		DEPrintf("领导者 %d(T=%d) 收到投票请求 %d\n", r.id, r.Term, m.MsgType)
 		if m.MsgType == pb.MessageType_MsgRequestVote {
+			DEPrintf("领导者 %d(T=%d) 收到投票请求\n", r.id, r.Term)
 			r.handleRequestVote(m)
 		}
 
@@ -460,6 +543,12 @@ func (r *Raft) Step(m pb.Message) error {
 			r.handleHeartbeat(m)
 		}
 
+		// 处理心跳回复
+		if m.MsgType == pb.MessageType_MsgHeartbeatResponse {
+			r.handleHeartbeatResponse(m)
+
+		}
+
 		// 领导者处理日志追加.  测试要求.  可能处理网络分区后的情形
 		if m.MsgType == pb.MessageType_MsgAppend {
 			r.handleAppendEntries(m)
@@ -467,7 +556,36 @@ func (r *Raft) Step(m pb.Message) error {
 
 		// 仅领导者处理日志回复
 		if m.MsgType == pb.MessageType_MsgAppendResponse {
+			DLPrintf("%d[%s] 处理 %d 日志追加回复\n", r.id, r.State, m.From)
 			r.handleAppendResponse(m)
+		}
+
+		// 领导者处理上层的命令日志
+		if m.MsgType == pb.MessageType_MsgPropose {
+			DLPrintf("=====处理上层请求 %d Leader 追加日志长度为 %d======\n", r.id, len(m.Entries))
+			// 首先加入自己的日志中
+			for i := 0; i < len(m.Entries); i++ {
+				e := m.Entries[0]
+				e.Index = r.RaftLog.LastIndex() + 1
+				e.Term = r.Term
+
+				r.RaftLog.entries = append(r.RaftLog.entries, *e)
+			}
+
+			// 推进自身的 Prs 以及重新判断 commit
+			r.Prs[r.id].Match = r.RaftLog.LastIndex()
+			r.Prs[r.id].Next = r.RaftLog.LastIndex() + 1
+			r.pushCommitted()
+
+			DLPrintf("此时 %d[%d] 的 RaftLog.commited = %d\n", r.id, r.State, r.RaftLog.committed)
+
+			// 向跟随者发生追加日志
+			for to := range r.Prs {
+				if to != r.id {
+					DEPrintf("propose to: %d\n", to)
+					r.sendAppend(to)
+				}
+			}
 		}
 	}
 	return nil
@@ -476,32 +594,226 @@ func (r *Raft) Step(m pb.Message) error {
 // handleAppendEntries 处理 AppendEntries RPC 请求。
 func (r *Raft) handleAppendEntries(m pb.Message) {
 	// Your Code Here (2A).
-	r.electionElapsed = 0
+	DLPrintf("节点%d(T=%d) 处理追加日志\n", r.id, r.Term)
+	DLPrintf("m.Term=%d, m.Index= %d, m.LogTerm = %d\n", m.Term, m.Index, m.LogTerm)
+
+	DLPrintf("节点 %d 的日志是:", r.id)
+	for _, e := range r.RaftLog.entries {
+		DLPrintf("[T=%d, I=%d]  ", e.Term, e.Index)
+	}
+	DLPrintf("\n")
 	msg := pb.Message{
 		MsgType: pb.MessageType_MsgAppendResponse,
-		To:      r.id,
+		To:      m.From,
 		From:    r.id,
 	}
 
 	if m.Term < r.Term {
 		// 当前领导者是落后状态, 拒绝
+		msg.Reject = true
 		msg.Term = r.Term
 
 		r.msgs = append(r.msgs, msg)
 		return
 	}
 
+	r.electionElapsed = 0
 	if m.Term >= r.Term {
 		r.Term = m.Term
 		msg.Term = r.Term
 		// 候选者退位: 任期大于等于当前任期, 就变为跟随者
 		r.becomeFollower(m.Term, m.From)
+
+		// if len(m.Entries) == 0 {
+		// 	// 处理广播: 推进 commited
+		// 	r.RaftLog.committed = max(m.Commit, r.RaftLog.committed)
+		// 	return
+		// }
+
+		// 日志匹配
+		curlastIndex := r.RaftLog.LastIndex()
+		curlastTerm, _ := r.RaftLog.Term(curlastIndex)
+		//索引和任期相同, 则此日志和之前的日志都相同
+		term, err := r.RaftLog.Term(m.Index)
+
+		if err != nil {
+			// 第一次匹配:本地日志太短, 还没到这个索引
+			DLPrintf("本地日志太短, 拒绝\n")
+			// lastIndex < preLogIndex: 说明 Leader 中 Next 错误, 需要回退
+			msg.Reject = true
+			msg.Index = curlastIndex
+			msg.LogTerm = curlastTerm
+			r.msgs = append(r.msgs, msg)
+
+			return
+		}
+
+		if term == m.LogTerm {
+			// 只有日志匹配才能继续判断日志
+			DLPrintf("%d 日志匹配通过✅️, 开始寻找共同前缀\n", r.id)
+
+			// if len(m.Entries) == 0 {
+			// 	// 处理广播: 推进 commited
+			// 	r.RaftLog.committed = max(m.Commit, r.RaftLog.committed)
+			// 	msg.Reject = false
+			// 	return
+			// }
+
+			// 第二次匹配: 比较新日志, 找共同前缀
+			n := len(m.Entries)
+			i := 0
+			for ; i < n; i++ {
+				tm, err := r.RaftLog.Term(m.Entries[i].Index)
+				if err != nil {
+					DLPrintf("直接追加日志\n")
+					// 3. 本地还没有这条日志: 从这里接上 leader 发来的剩余条目
+					// 说明 Follower 缺失日志, 追加缺失日志即可
+					for _, e := range m.Entries[i:] {
+						r.RaftLog.entries = append(r.RaftLog.entries, *e)
+					}
+
+					msg.Reject = false                // 表示全部添加
+					msg.Index = r.RaftLog.LastIndex() // 让领导者更新 Prs
+
+					r.RaftLog.committed = min(m.Commit, msg.Index)
+
+					r.msgs = append(r.msgs, msg)
+					return
+				}
+				if tm != m.Entries[i].Term {
+					DLPrintf("需要先截断日志再追加\n")
+					// 维护 stabled
+					r.RaftLog.stabled = m.Index + uint64(i)
+					// 2.本地已有条目, 但任期不同: 先从当前截断, 再接上 leader 发来的剩余条目
+					baseidx, _ := r.RaftLog.storage.FirstIndex()
+					idx := m.Entries[i].Index - baseidx
+					r.RaftLog.entries = r.RaftLog.entries[:idx]
+					for _, e := range m.Entries[i:] {
+						r.RaftLog.entries = append(r.RaftLog.entries, *e)
+					}
+
+					msg.Reject = false                           // 表示全部添加
+					msg.Index = m.Index + uint64(len(m.Entries)) // 让领导者更新 Prs
+
+					r.RaftLog.committed = min(m.Commit, msg.Index)
+
+					r.msgs = append(r.msgs, msg)
+					return
+				}
+
+				// 1. 本地已有条目且任期相同: 继续看下一条
+			}
+
+			// 4. 请求中的条目都检查完了, 本地还有更长的后缀: 保留
+			// i == n: 说明完全相同或Follower日志更多
+
+			// 更新 commit
+			// r.RaftLog.committed = min(m.Commit, r.RaftLog.LastIndex()) // 没有添加也就没必要更新
+
+			// 回复
+			msg.Reject = false                           // 表示全部添加
+			msg.Index = m.Index + uint64(len(m.Entries)) // 让领导者更新 Prs
+
+			// 空 Entries 可走此路径, 需要更新 commit
+			lastNew := m.Index + uint64(len(m.Entries)) // 本次 Append 覆盖到的最后索引
+			if m.Commit > r.RaftLog.committed {
+				r.RaftLog.committed = min(m.Commit, lastNew)
+			}
+
+			DLPrintf(".....节点 %d 的 commited 推进为 %d\n", r.id, r.RaftLog.committed)
+
+			r.msgs = append(r.msgs, msg)
+			return
+		}
+
+		// 第一次匹配: 这个位置有日志, 但任期不同
+		DLPrintf("%d 日志匹配不通过❌️\n", r.id)
+
+		// 回复, 并告知领导者目前冲突的位置
+		msg.Reject = true
+		msg.Index = m.Index
+		msg.LogTerm = term
+
+		r.msgs = append(r.msgs, msg)
 	}
 }
 
 func (r *Raft) handleAppendResponse(m pb.Message) {
 	if m.Term > r.Term {
 		r.becomeFollower(m.Term, 0)
+	}
+
+	// 判断跟随者是否添加日志
+	if m.Reject {
+		// 拒绝, 说明日志太多, 重新发送.  bug: lastindex冲突时会与日志远远落后重复判断, 故要-1
+		if r.Prs[m.From].Next-1 > m.Index {
+			// 跟随者远远落后, 更新 Next 并重新发送.  先使用 --
+			DLPrintf("AppendResponse:  %d 的日志远远落后, 快速回退到跟随者LastIndex() = %d 重新发送\n", m.From, m.Index)
+			r.Prs[m.From].Next = m.Index + 1 // m.Index 是远远落后的最后一个日志, 应该用于 Match
+			r.sendAppend(m.From)
+			return
+		}
+
+		DLPrintf("AppendResponse: Leader 对 %d 的日志匹配不通过, 需要逐个回退\n", m.From)
+		r.Prs[m.From].Next--
+		r.sendAppend(m.From)
+	} else {
+		DLPrintf("AppendResponse: %d 追加日志成功, m.Index = %d\n", m.From, m.Index)
+		// 同意, 推进对应 Prs 信息
+		r.Prs[m.From].Match = m.Index
+		r.Prs[m.From].Next = m.Index + 1
+
+		// 重算 commit, 根据 Prs.Next 推进
+		r.pushCommitted()
+	}
+}
+
+// 计算领导者的 commit 是否需要推进
+func (r *Raft) pushCommitted() {
+	DLPrintf("pushCommitted: commited = %d, 尝试推进\n", r.RaftLog.committed)
+	newcmt := r.RaftLog.committed
+	for {
+		newcmt++
+		count := 0
+		for _, p := range r.Prs {
+			if p.Match >= newcmt {
+				count++
+			}
+		}
+
+		if count <= len(r.Prs)/2 {
+			newcmt--
+			break
+		}
+	}
+
+	term, _ := r.RaftLog.Term(newcmt)
+	if newcmt > r.RaftLog.committed && newcmt <= r.RaftLog.LastIndex() && term == r.Term {
+		DLPrintf("%d[%s] 的 commited 变化: %d -> %d\n", r.id, r.State, r.RaftLog.committed, newcmt)
+		DLPrintf("%d[%s] 的 applied = %d\n", r.id, r.State, r.RaftLog.applied)
+
+		r.RaftLog.committed = newcmt
+
+		// 广播
+		// LogTerm 和 Index 应该以 commited 处日志为准
+		DLPrintf("==> commited 推进, 发送广播 MsgAppend\n")
+		logterm, _ := r.RaftLog.Term(newcmt)
+
+		for to := range r.Prs {
+			if to != r.id {
+				msg := pb.Message{
+					MsgType: pb.MessageType_MsgAppend,
+					To:      to,
+					From:    r.id,
+					Term:    r.Term,
+					LogTerm: logterm,
+					Index:   r.RaftLog.committed,
+					Commit:  r.RaftLog.committed,
+				}
+
+				r.msgs = append(r.msgs, msg)
+			}
+		}
 	}
 }
 
@@ -510,20 +822,64 @@ func (r *Raft) handleHeartbeat(m pb.Message) {
 	// Your Code Here (2A).
 	r.electionElapsed = 0
 
-	DEPrintf("%s %d 处理心跳\n", r.State, r.id)
+	msg := pb.Message{
+		MsgType: pb.MessageType_MsgHeartbeatResponse,
+		To:      m.From,
+		From:    r.id,
+	}
 
-	// 可能要更新一些数据或进行一些判断处理
-	if m.Term >= r.Term && r.State != StateFollower {
-		r.becomeFollower(m.Term, m.From)
+	DEPrintf("== %d[%s] 处理心跳\n", r.id, r.State)
+
+	if m.Term < r.Term {
+		// 任期更旧
+		msg.Term = r.Term
+
+		r.msgs = append(r.msgs, msg)
+		DEPrintf("== 任期更旧, 拒绝心跳\n")
 		return
 	}
-	r.Term = m.Term
+
+	// 可能要更新一些数据或进行一些判断处理
+	if m.Term >= r.Term {
+		r.becomeFollower(m.Term, m.From)
+
+		DEPrintf("== 接受心跳并回复\n")
+
+		// 用 index 代替 committed ?
+		msg.Commit = r.RaftLog.committed
+
+		r.msgs = append(r.msgs, msg)
+		return
+	}
+}
+
+func (r *Raft) handleHeartbeatResponse(m pb.Message) {
+	DLPrintf("%d 处理 %d 的心跳回复", r.id, m.From)
+	if m.Term > r.Term {
+		r.becomeFollower(m.Term, 0)
+	}
+
+	// 判断 commit
+	if m.Commit < r.RaftLog.committed {
+		DLPrintf("%d 的 committed 落后, 发送追加日志", r.id, m.From)
+		r.sendAppend(m.From)
+	}
+
 }
 
 // add: 处理请求投票 RPC
 func (r *Raft) handleRequestVote(m pb.Message) {
-	r.electionElapsed = 0
+	// r.electionElapsed = 0  // 应该在收到有效的当前领导者消息，或者实际授予投票时重置.
 	// 先看任期, 任期相同看日志
+	DEPrintf("节点 %d handleRequestVote: m.Term = %d, 节点%d Term = %d\n", r.id, m.Term, r.id, r.Term)
+
+	DLPrintf("节点 %d 的日志是:", r.id)
+	for _, e := range r.RaftLog.entries {
+		DLPrintf("[T=%d, I=%d]  ", e.Term, e.Index)
+	}
+	DLPrintf("\n")
+
+	DLPrintf("m.Index = %d, 投票情况为 T=%d(Vote=%d)\n", m.Index, r.Term, r.Vote)
 	msg := pb.Message{
 		MsgType: pb.MessageType_MsgRequestVoteResponse,
 		To:      m.From,
@@ -542,44 +898,136 @@ func (r *Raft) handleRequestVote(m pb.Message) {
 	}
 
 	if m.Term > r.Term {
-		// 任期大一定投票投票
-		r.becomeFollower(m.Term, m.From)
-		// 更新自己的信息
+		// 任期大一定投票投票 ❌️ 任期大也要比较日志
+		// 把 currentTerm 更新到 m.Term，清除上一任期的投票记录, 当前节点继续处于 follower 状态
 		r.Term = m.Term
-		r.Vote = m.From
+		r.Vote = 0
+		r.becomeFollower(m.Term, None)
+
+		// 比较日志: 先比较最后一条日志的任期, 任期相同再比较索引
+		lastIndex := r.RaftLog.LastIndex()
+		lastTerm, _ := r.RaftLog.Term(lastIndex)
+
+		if m.LogTerm > lastTerm {
+			// 候选人的日志更新, 日志检查通过
+			r.electionElapsed = 0
+			msg.Term = r.Term
+
+			msg.Reject = false
+			r.Vote = m.From
+
+			DEPrintf("%d 同意候选人 %d 当领导者, 投票\n", r.id, m.From)
+
+			r.msgs = append(r.msgs, msg)
+			return
+		}
+
+		if m.LogTerm < lastTerm {
+			// 候选人的日志更旧, 拒绝投票
+			msg.Term = r.Term
+			msg.Reject = true
+
+			DEPrintf("%d 不同意候选人 %d 当领导者, 拒绝投票\n", r.id, m.From)
+
+			r.msgs = append(r.msgs, msg)
+			return
+		}
+
+		// 相等, 比较索引
+		if m.Index >= lastIndex {
+			// 至少和本地一样大, 同意投票
+			r.electionElapsed = 0
+			msg.Term = r.Term
+			msg.Reject = false
+			r.Vote = m.From
+
+			DEPrintf("%d 同意候选人 %d 当领导者, 投票\n", r.id, m.From)
+
+			r.msgs = append(r.msgs, msg)
+			return
+		}
+
+		// 索引小于本地, 拒绝投票
 
 		// 回复
 		msg.Term = r.Term
-		msg.Reject = false
-
-		DEPrintf("%d 同意 %d 当领导者\n", r.id, m.From)
+		msg.Reject = true
 
 		r.msgs = append(r.msgs, msg)
-
 		return
 
 	}
 
 	if m.Term == r.Term {
-		DEPrintf("- 任期相同 ")
+		DEPrintf("- 任期相同\n")
 		msg.Term = r.Term
 		// 任期相同看是否投过票
 
 		// 仅没投过票或收到已投票节点的再次请求再会
-		if r.Vote == 0 || r.Vote == m.From {
-			msg.Reject = false
-			DEPrintf("-- %d 同意 %d 投票请求\n", r.id, m.From)
-		} else {
+		if r.Vote == m.From {
+			r.electionElapsed = 0 // ?? 这里呢
+			DEPrintf(" -- %d 重复的节点 %d 投票, 继续同意\n", r.id, m.From)
 
-			// 拒绝
-			msg.Reject = true
-			DEPrintf("-- %d 拒绝 %d 投票请求\n", r.id, m.From)
+			msg.Reject = false
+
+			r.msgs = append(r.msgs, msg)
+			return
 		}
 
-		r.msgs = append(r.msgs, msg)
+		if r.Vote != 0 {
+			DEPrintf(" -- 已经投过票, 拒绝\n")
+			msg.Reject = true
 
-		// 比较日志
-		// DEPrintf("任期相同, 比较日志\n")
+			DEPrintf("%d 已经投过票, 不同意候选人 %d 当领导者, 投票\n", r.id, m.From)
+
+			r.msgs = append(r.msgs, msg)
+			return
+		}
+		// 比较日志: 先比较最后一条日志的任期, 任期相同再比较索引
+		lastIndex := r.RaftLog.LastIndex()
+		lastTerm, _ := r.RaftLog.Term(lastIndex)
+
+		DEPrintf(" -- 比较日志任期\n")
+
+		if m.LogTerm > lastTerm {
+			// 候选人的日志更新, 日志检查通过, 同意投票
+			r.electionElapsed = 0
+			msg.Reject = false
+			r.Vote = m.From
+
+			DEPrintf(" -- 日志任期检查通过: %d 同意候选人 %d 当领导者, 投票\n", r.id, m.From)
+
+			r.msgs = append(r.msgs, msg)
+			return
+		}
+
+		if m.LogTerm < lastTerm {
+			// 候选人的日志更旧, 拒绝投票
+			msg.Reject = true
+
+			DEPrintf(" -- 日志任期检查不通过: %d 不同意候选人 %d 当领导者, 拒绝投票\n", r.id, m.From)
+
+			r.msgs = append(r.msgs, msg)
+			return
+		}
+
+		// 相等, 比较索引
+		if m.Index >= lastIndex {
+			// 至少和本地一样大, 同意投票
+			r.electionElapsed = 0
+			msg.Reject = false
+			r.Vote = m.From
+
+			DEPrintf(" -- 日志索引检查通过: %d 同意候选人 %d 当领导者, 投票\n", r.id, m.From)
+
+			r.msgs = append(r.msgs, msg)
+			return
+		}
+
+		// 索引小, 拒绝投票
+		msg.Reject = true
+		DEPrintf(" -- 日志索引检查不通过: %d 不同意候选人 %d 当领导者, 拒绝投票\n", r.id, m.From)
+		r.msgs = append(r.msgs, msg)
 	}
 }
 
@@ -587,25 +1035,32 @@ func (r *Raft) handleRequestVoteResponse(m pb.Message) {
 	r.votes[m.From] = !m.Reject // Reject 为 false 表示投票
 	if m.Reject && r.Term < m.Term {
 		// 有任期更大的候选者或领导人, 故转为跟随者
-		r.becomeFollower(m.Term, m.From)
+		r.becomeFollower(m.Term, None)
 		return
 	}
 
 	// fmt.Printf("准备统计票数\n")
 
 	if r.State == StateCandidate {
-		// 判断 true 个数
-		count := 0
+		// 判断 true 个数 + false
+		agreecount := 0
+		disagreect := 0
 		for _, v := range r.votes {
 			if v {
-				count++
+				agreecount++
+			} else {
+				disagreect++
 			}
 		}
 
-		DEPrintf("%d 得到的票数为: %d\n", r.id, count)
+		DEPrintf("%d 得到的同意票数为 %d, 拒绝票数为 %d\n", r.id, agreecount, disagreect)
 
-		if count > len(r.Prs)/2 {
+		if agreecount > len(r.Prs)/2 {
 			r.becomeLeader()
+		}
+
+		if disagreect > len(r.Prs)/2 {
+			r.becomeFollower(r.Term, 0)
 		}
 	}
 }
