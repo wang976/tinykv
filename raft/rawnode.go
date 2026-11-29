@@ -20,77 +20,97 @@ import (
 	pb "github.com/pingcap-incubator/tinykv/proto/pkg/eraftpb"
 )
 
-// ErrStepLocalMsg is returned when try to step a local raft message
+// ErrStepLocalMsg 在尝试处理本地 Raft 消息时返回。
 var ErrStepLocalMsg = errors.New("raft: cannot step raft local message")
 
-// ErrStepPeerNotFound is returned when try to step a response message
-// but there is no peer found in raft.Prs for that node.
+// ErrStepPeerNotFound 在尝试处理响应消息时返回，
+// 表示 raft.Prs 中找不到发送该响应的节点。
 var ErrStepPeerNotFound = errors.New("raft: cannot step as peer not found")
 
-// SoftState provides state that is volatile and does not need to be persisted to the WAL.
+// SoftState 包含易失状态，无需持久化到预写日志（WAL）。
 type SoftState struct {
 	Lead      uint64
 	RaftState StateType
 }
 
-// Ready encapsulates the entries and messages that are ready to read,
-// be saved to stable storage, committed or sent to other peers.
-// All fields in Ready are read-only.
+type HardState struct {
+	Term   uint64
+	Vote   uint64
+	Commit uint64
+}
+
+// Ready 封装了可供读取、持久化、提交或发送给其他节点的日志条目和消息。
+// Ready 的所有字段均为只读。
 type Ready struct {
-	// The current volatile state of a Node.
-	// SoftState will be nil if there is no update.
-	// It is not required to consume or store SoftState.
+	// 节点当前的易失状态。
+	// 如果没有更新，SoftState 为 nil。
+	// 应用程序可以忽略 SoftState，无需保存它。
 	*SoftState
 
-	// The current state of a Node to be saved to stable storage BEFORE
-	// Messages are sent.
-	// HardState will be equal to empty state if there is no update.
+	// 节点当前的状态，必须在发送 Messages 之前持久化。
+	// 如果没有更新，HardState 为空状态。
 	pb.HardState
 
-	// Entries specifies entries to be saved to stable storage BEFORE
-	// Messages are sent.
+	// Entries 包含必须在发送 Messages 之前持久化的日志条目。
 	Entries []pb.Entry
 
-	// Snapshot specifies the snapshot to be saved to stable storage.
+	// Snapshot 是需要持久化的快照。
 	Snapshot pb.Snapshot
 
-	// CommittedEntries specifies entries to be committed to a
-	// store/state-machine. These have previously been committed to stable
-	// store.
+	// CommittedEntries 包含需要应用到存储或状态机的日志条目。
+	// 这些条目已经持久化。
 	CommittedEntries []pb.Entry
 
-	// Messages specifies outbound messages to be sent AFTER Entries are
-	// committed to stable storage.
-	// If it contains a MessageType_MsgSnapshot message, the application MUST report back to raft
-	// when the snapshot has been received or has failed by calling ReportSnapshot.
+	// Messages 包含必须在 Entries 持久化之后才能发送的消息。
+	// 如果其中包含 MessageType_MsgSnapshot 消息，应用程序必须在快照被接收
+	// 或传输失败时调用 ReportSnapshot，将结果报告给 Raft。
 	Messages []pb.Message
 }
 
-// RawNode is a wrapper of Raft.
+// RawNode 封装了 Raft。
 type RawNode struct {
 	Raft *Raft
 	// Your Data Here (2A).
+	softstate *SoftState
+	hardstate HardState
 }
 
-// NewRawNode returns a new RawNode given configuration and a list of raft peers.
+// NewRawNode 根据给定的配置和 Raft 节点列表返回一个新的 RawNode。
 func NewRawNode(config *Config) (*RawNode, error) {
 	// Your Code Here (2A).
-	return nil, nil
+	raft := newRaft(config)
+
+	softstate := &SoftState{
+		Lead:      raft.Lead,
+		RaftState: raft.State,
+	}
+
+	hardstate := HardState{
+		Term:   raft.Term,
+		Vote:   raft.Vote,
+		Commit: raft.RaftLog.committed,
+	}
+	rawnode := &RawNode{
+		Raft:      raft,
+		softstate: softstate,
+		hardstate: hardstate,
+	}
+	return rawnode, nil
 }
 
-// Tick advances the internal logical clock by a single tick.
+// Tick 将内部逻辑时钟推进一个时钟步长。
 func (rn *RawNode) Tick() {
 	rn.Raft.tick()
 }
 
-// Campaign causes this RawNode to transition to candidate state.
+// Campaign 使当前 RawNode 进入候选者状态。
 func (rn *RawNode) Campaign() error {
 	return rn.Raft.Step(pb.Message{
 		MsgType: pb.MessageType_MsgHup,
 	})
 }
 
-// Propose proposes data be appended to the raft log.
+// Propose 提议将数据追加到 Raft 日志。
 func (rn *RawNode) Propose(data []byte) error {
 	ent := pb.Entry{Data: data}
 	return rn.Raft.Step(pb.Message{
@@ -99,7 +119,7 @@ func (rn *RawNode) Propose(data []byte) error {
 		Entries: []*pb.Entry{&ent}})
 }
 
-// ProposeConfChange proposes a config change.
+// ProposeConfChange 提议变更集群配置。
 func (rn *RawNode) ProposeConfChange(cc pb.ConfChange) error {
 	data, err := cc.Marshal()
 	if err != nil {
@@ -112,7 +132,7 @@ func (rn *RawNode) ProposeConfChange(cc pb.ConfChange) error {
 	})
 }
 
-// ApplyConfChange applies a config change to the local node.
+// ApplyConfChange 在本地节点应用配置变更。
 func (rn *RawNode) ApplyConfChange(cc pb.ConfChange) *pb.ConfState {
 	if cc.NodeId == None {
 		return &pb.ConfState{Nodes: nodes(rn.Raft)}
@@ -128,9 +148,9 @@ func (rn *RawNode) ApplyConfChange(cc pb.ConfChange) *pb.ConfState {
 	return &pb.ConfState{Nodes: nodes(rn.Raft)}
 }
 
-// Step advances the state machine using the given message.
+// Step 使用给定的消息推进状态机。
 func (rn *RawNode) Step(m pb.Message) error {
-	// ignore unexpected local messages receiving over network
+	// 忽略意外从网络收到的本地消息。
 	if IsLocalMsg(m.MsgType) {
 		return ErrStepLocalMsg
 	}
@@ -140,26 +160,120 @@ func (rn *RawNode) Step(m pb.Message) error {
 	return ErrStepPeerNotFound
 }
 
-// Ready returns the current point-in-time state of this RawNode.
+// Ready 返回当前 RawNode 在调用时刻的状态。
 func (rn *RawNode) Ready() Ready {
 	// Your Code Here (2A).
-	return Ready{}
+	softstate := &SoftState{
+		Lead:      rn.Raft.Lead,
+		RaftState: rn.Raft.State,
+	}
+	// softstate 是否有更新
+	if *rn.softstate == *softstate {
+		softstate = nil
+	}
+
+	hard := HardState{
+		Term:   rn.Raft.Term,
+		Vote:   rn.Raft.Vote,
+		Commit: rn.Raft.RaftLog.committed,
+	}
+
+	hardstate := pb.HardState{
+		Term:   rn.Raft.Term,
+		Vote:   rn.Raft.Vote,
+		Commit: rn.Raft.RaftLog.committed,
+	}
+
+	if rn.hardstate == hard {
+		hardstate = pb.HardState{}
+	}
+
+	ready := Ready{
+		SoftState:        softstate,
+		HardState:        hardstate,
+		Entries:          rn.Raft.RaftLog.unstableEntries(),
+		CommittedEntries: rn.Raft.RaftLog.nextEnts(),
+	}
+
+	DRPrintf("Ready: Entries = %d , ComEntries = %d\n", ready.Entries, ready.CommittedEntries)
+
+	return ready
 }
 
-// HasReady called when RawNode user need to check if any Ready pending.
+// HasReady 检查是否有待处理的 Ready。
 func (rn *RawNode) HasReady() bool {
+	DRPrintf("HasReady: ")
 	// Your Code Here (2A).
+
+	softstate := &SoftState{
+		Lead:      rn.Raft.Lead,
+		RaftState: rn.Raft.State,
+	}
+	// softstate 是否有更新.  两个均不可能为 nil, 故可直接解引用
+	if *rn.softstate != *softstate {
+		return true
+	}
+
+	hardstate := HardState{
+		Term:   rn.Raft.Term,
+		Vote:   rn.Raft.Vote,
+		Commit: rn.Raft.RaftLog.committed,
+	}
+
+	if rn.hardstate != hardstate {
+		return true
+	}
+
+	if len(rn.Raft.RaftLog.unstableEntries()) != 0 {
+		return true
+	}
+
+	if len(rn.Raft.RaftLog.nextEnts()) != 0 {
+		return true
+	}
+
+	if len(rn.Raft.msgs) != 0 {
+		return true
+	}
 	return false
 }
 
-// Advance notifies the RawNode that the application has applied and saved progress in the
-// last Ready results.
+// Advance 通知 RawNode，应用程序已完成对上一次 Ready 的应用和持久化。
 func (rn *RawNode) Advance(rd Ready) {
+	DRPrintf("advance: \n")
 	// Your Code Here (2A).
+	if len(rd.Entries) != 0 {
+		rn.Raft.RaftLog.stabled = rd.Entries[len(rd.Entries)-1].Index
+	}
+	if len(rd.CommittedEntries) != 0 {
+		rn.Raft.RaftLog.applied = rd.CommittedEntries[len(rd.CommittedEntries)-1].Index
+	}
+
+	// rn.Raft.RaftLog.stabled += uint64(len(rd.Entries))
+	// rn.Raft.RaftLog.applied += uint64(len(rd.CommittedEntries))
+
+	// TODO 清空 r.msg, 有隐患
+	rn.Raft.msgs = []pb.Message{}
+
+	// 更新记录的 SoftState 和 HardState
+	if rd.SoftState != nil {
+		// 非空才记录
+		rn.softstate = rd.SoftState
+	}
+
+	hard := HardState{
+		// 非空才记录
+		Term:   rd.HardState.Term,
+		Vote:   rd.HardState.Vote,
+		Commit: rd.HardState.Commit,
+	}
+
+	if hard != (HardState{}) {
+		rn.hardstate = hard
+	}
 }
 
-// GetProgress return the Progress of this node and its peers, if this
-// node is leader.
+// GetProgress 在本节点是领导者时，返回本节点及其他节点的 Progress。
 func (rn *RawNode) GetProgress() map[uint64]Progress {
 	prs := make(map[uint64]Progress)
 	if rn.Raft.State == StateLeader {
@@ -170,7 +284,7 @@ func (rn *RawNode) GetProgress() map[uint64]Progress {
 	return prs
 }
 
-// TransferLeader tries to transfer leadership to the given transferee.
+// TransferLeader 尝试将领导权移交给指定节点。
 func (rn *RawNode) TransferLeader(transferee uint64) {
 	_ = rn.Raft.Step(pb.Message{MsgType: pb.MessageType_MsgTransferLeader, From: transferee})
 }

@@ -246,9 +246,10 @@ package raft
 
 import "fmt"
 
-const Debug = false
-const DebugElection = true
-const DebugLog = true
+const Debug = true
+const DebugElection = false
+const DebugLog = false
+const DebugRaw = false
 
 func DEPrintf(format string, a ...interface{}) {
 	if Debug && DebugElection {
@@ -259,6 +260,12 @@ func DEPrintf(format string, a ...interface{}) {
 
 func DLPrintf(format string, a ...interface{}) {
 	if Debug && DebugLog {
+		fmt.Printf("\x1b[36m"+format+"\x1b[0m", a...)
+	}
+}
+
+func DRPrintf(format string, a ...interface{}) {
+	if Debug && DebugRaw {
 		fmt.Printf("\x1b[36m"+format+"\x1b[0m", a...)
 	}
 }

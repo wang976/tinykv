@@ -185,6 +185,7 @@ func newRaft(c *Config) *Raft {
 
 	// 从 HardState 恢复 Term, Vote, Commit
 	hardstate, _, _ := c.Storage.InitialState()
+	raftlog.committed = hardstate.Commit
 
 	return &Raft{
 		id:               c.ID,
@@ -439,6 +440,8 @@ func (r *Raft) becomeLeader() {
 			r.sendAppend(to)
 		}
 	}
+
+	r.pushCommitted()
 
 }
 
