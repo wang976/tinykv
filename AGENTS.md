@@ -15,8 +15,6 @@ design, implement, and debug your software.
 
 # Project2 RaftKV
 
-正在实现 Project2: StandaloneKV
-
 课程文档: https://github.com/talent-plan/tinykv/blob/course/doc/project2-RaftKV.md
 
 The project has 3 parts you need to do, including:
@@ -24,5 +22,3 @@ The project has 3 parts you need to do, including:
 - Implement the basic Raft algorithm
 - Build a fault-tolerant KV server on top of Raft
 - Add the support of raftlog GC and snapshot
-
-可对比 mit6.5840 spring 2025 中的 lab3: Raft 来介绍

@@ -179,13 +179,21 @@ func newRaft(c *Config) *Raft {
 
 	// 填充 Prs
 	prs := make(map[uint64]*Progress)
-	for _, p := range c.peers {
-		prs[p] = nil
-	}
 
 	// 从 HardState 恢复 Term, Vote, Commit
-	hardstate, _, _ := c.Storage.InitialState()
+	hardstate, configstate, _ := c.Storage.InitialState()
 	raftlog.committed = hardstate.Commit
+
+	if len(c.peers) != 0 {
+		for _, p := range c.peers {
+			prs[p] = &Progress{0, 1}
+		}
+	} else {
+		// fmt.Println("使用 configstate 创建 prs, len=", len(configstate.Nodes))
+		for _, p := range configstate.Nodes {
+			prs[p] = &Progress{0, 1}
+		}
+	}
 
 	return &Raft{
 		id:               c.ID,
@@ -386,17 +394,17 @@ func (r *Raft) becomeLeader() {
 		r.State = StateLeader
 	}
 
-	var oidx uint64
-	if len(r.RaftLog.entries) != 0 {
-		oidx = r.RaftLog.entries[len(r.RaftLog.entries)-1].Index
-	} else {
-		oidx = 0
-	}
+	// var oidx uint64
+	// if len(r.RaftLog.entries) != 0 {
+	// 	oidx = r.RaftLog.entries[len(r.RaftLog.entries)-1].Index
+	// } else {
+	// 	oidx = 0
+	// }
 	// 提出一个空操作
 	ety := pb.Entry{
 		EntryType: 0,
 		Term:      r.Term,
-		Index:     oidx + 1,
+		Index:     r.RaftLog.LastIndex() + 1,
 		Data:      nil,
 	}
 	// 这里可能有问题
@@ -576,6 +584,7 @@ func (r *Raft) Step(m pb.Message) error {
 			}
 
 			// 推进自身的 Prs 以及重新判断 commit
+			// fmt.Println("r.Prs len = ", len(r.Prs))
 			r.Prs[r.id].Match = r.RaftLog.LastIndex()
 			r.Prs[r.id].Next = r.RaftLog.LastIndex() + 1
 			r.pushCommitted()
@@ -678,15 +687,18 @@ func (r *Raft) handleAppendEntries(m pb.Message) {
 					msg.Reject = false                // 表示全部添加
 					msg.Index = r.RaftLog.LastIndex() // 让领导者更新 Prs
 
-					r.RaftLog.committed = min(m.Commit, msg.Index)
+					newcommit := min(m.Commit, msg.Index)
+					if newcommit >= r.RaftLog.committed {
+						r.RaftLog.committed = newcommit
+					}
 
 					r.msgs = append(r.msgs, msg)
 					return
 				}
 				if tm != m.Entries[i].Term {
 					DLPrintf("需要先截断日志再追加\n")
-					// 维护 stabled
-					r.RaftLog.stabled = m.Index + uint64(i)
+					// 维护 stabled.  fix(把握正确语义): 冲突位置可能在 stabled 之后, 需维护正确索引.
+					r.RaftLog.stabled = min(r.RaftLog.stabled, m.Entries[i].Index-1)
 					// 2.本地已有条目, 但任期不同: 先从当前截断, 再接上 leader 发来的剩余条目
 					baseidx, _ := r.RaftLog.storage.FirstIndex()
 					idx := m.Entries[i].Index - baseidx
@@ -698,7 +710,10 @@ func (r *Raft) handleAppendEntries(m pb.Message) {
 					msg.Reject = false                           // 表示全部添加
 					msg.Index = m.Index + uint64(len(m.Entries)) // 让领导者更新 Prs
 
-					r.RaftLog.committed = min(m.Commit, msg.Index)
+					newcommit := min(m.Commit, msg.Index)
+					if newcommit >= r.RaftLog.committed {
+						r.RaftLog.committed = newcommit
+					}
 
 					r.msgs = append(r.msgs, msg)
 					return
@@ -744,6 +759,11 @@ func (r *Raft) handleAppendEntries(m pb.Message) {
 func (r *Raft) handleAppendResponse(m pb.Message) {
 	if m.Term > r.Term {
 		r.becomeFollower(m.Term, 0)
+		return
+	}
+
+	if m.Term < r.Term {
+		return
 	}
 
 	// 判断跟随者是否添加日志
@@ -860,7 +880,13 @@ func (r *Raft) handleHeartbeatResponse(m pb.Message) {
 	DLPrintf("%d 处理 %d 的心跳回复", r.id, m.From)
 	if m.Term > r.Term {
 		r.becomeFollower(m.Term, 0)
+		return
 	}
+
+	// if m.Term < r.Term {
+	// 	// 说明是旧的消息, 不处理
+	// 	return
+	// }
 
 	// 判断 commit
 	if m.Commit < r.RaftLog.committed {
@@ -1035,12 +1061,14 @@ func (r *Raft) handleRequestVote(m pb.Message) {
 }
 
 func (r *Raft) handleRequestVoteResponse(m pb.Message) {
-	r.votes[m.From] = !m.Reject // Reject 为 false 表示投票
 	if m.Reject && r.Term < m.Term {
 		// 有任期更大的候选者或领导人, 故转为跟随者
 		r.becomeFollower(m.Term, None)
 		return
 	}
+
+	// 旧任期的投票响应.
+	r.votes[m.From] = !m.Reject // Reject 为 false 表示投票
 
 	// fmt.Printf("准备统计票数\n")
 

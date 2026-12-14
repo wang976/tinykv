@@ -104,8 +104,8 @@ type Transport interface {
 	Send(msg *rspb.RaftMessage) error
 }
 
-/// loadPeers loads peers in this store. It scans the db engine, loads all regions and their peers from it
-/// WARN: This store should not be used before initialized.
+// / loadPeers loads peers in this store. It scans the db engine, loads all regions and their peers from it
+// / WARN: This store should not be used before initialized.
 func (bs *Raftstore) loadPeers() ([]*peer, error) {
 	// Scan region meta to get saved regions.
 	startKey := meta.RegionMetaMinKey
@@ -194,9 +194,9 @@ func (bs *Raftstore) clearStaleMeta(kvWB, raftWB *engine_util.WriteBatch, origin
 
 type workers struct {
 	raftLogGCWorker  *worker.Worker
-	schedulerWorker  *worker.Worker
-	splitCheckWorker *worker.Worker
-	regionWorker     *worker.Worker
+	schedulerWorker  *worker.Worker //
+	splitCheckWorker *worker.Worker // 检查 Region 是否需要分裂
+	regionWorker     *worker.Worker // 生成, 应用 snapshot 等
 	wg               *sync.WaitGroup
 }
 

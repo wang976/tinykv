@@ -14,7 +14,9 @@
 
 package raft
 
-import pb "github.com/pingcap-incubator/tinykv/proto/pkg/eraftpb"
+import (
+	pb "github.com/pingcap-incubator/tinykv/proto/pkg/eraftpb"
+)
 
 // RaftLog 管理日志条目，其结构如下：
 //
@@ -116,6 +118,8 @@ func (l *RaftLog) unstableEntries() []pb.Entry {
 		return l.allEntries()
 	}
 
+	// fmt.Printf("baseidx=%d, l.stabled=%d\n", baseidx, l.stabled)
+
 	// 不包括 stable
 	return l.entries[l.stabled+1-baseidx:]
 }
@@ -130,9 +134,11 @@ func (l *RaftLog) nextEnts() (ents []pb.Entry) {
 	}
 	// baseidx-- // 此时为占位符索引
 
-	apply := l.applied - baseidx
-	commit := l.committed - baseidx
-	return l.entries[apply+1 : commit+1]
+	// fmt.Printf("applied = %d, committed = %d, baseid=%d\n", l.applied, l.committed, baseidx)
+	apply := l.applied + 1 - baseidx
+	commit := l.committed + 1 - baseidx
+	// fmt.Printf("apply = %d, commit = %d, entries len=%d\n", apply, commit, len(l.entries))
+	return l.entries[apply:commit]
 }
 
 // LastIndex 返回最后一条日志的索引。

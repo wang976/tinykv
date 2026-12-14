@@ -188,11 +188,13 @@ func (rn *RawNode) Ready() Ready {
 		hardstate = pb.HardState{}
 	}
 
+	// 没有 snapshot 和 message
 	ready := Ready{
 		SoftState:        softstate,
 		HardState:        hardstate,
 		Entries:          rn.Raft.RaftLog.unstableEntries(),
 		CommittedEntries: rn.Raft.RaftLog.nextEnts(),
+		Messages:         rn.Raft.msgs,
 	}
 
 	DRPrintf("Ready: Entries = %d , ComEntries = %d\n", ready.Entries, ready.CommittedEntries)

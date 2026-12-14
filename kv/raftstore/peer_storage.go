@@ -23,7 +23,7 @@ import (
 )
 
 type ApplySnapResult struct {
-	// PrevRegion is the region before snapshot applied
+	// PrevRegion 是应用快照前的 Region。
 	PrevRegion *metapb.Region
 	Region     *metapb.Region
 }
@@ -31,26 +31,26 @@ type ApplySnapResult struct {
 var _ raft.Storage = new(PeerStorage)
 
 type PeerStorage struct {
-	// current region information of the peer
+	// 当前 Peer 所属的 Region 信息。
 	region *metapb.Region
-	// current raft state of the peer
+	// 当前 Peer 的 Raft 状态。
 	raftState *rspb.RaftLocalState
-	// current apply state of the peer
+	// 当前 Peer 的日志应用状态。
 	applyState *rspb.RaftApplyState
 
-	// current snapshot state
+	// 当前快照状态。
 	snapState snap.SnapState
-	// regionSched used to schedule task to region worker
+	// regionSched 用于向 Region worker 提交任务。
 	regionSched chan<- worker.Task
-	// generate snapshot tried count
+	// 尝试生成快照的次数。
 	snapTriedCnt int
-	// Engine include two badger instance: Raft and Kv
+	// Engines 包含 Raft 和 KV 两个 Badger 实例。
 	Engines *engine_util.Engines
-	// Tag used for logging
+	// Tag 用于标识日志输出。
 	Tag string
 }
 
-// NewPeerStorage get the persist raftState from engines and return a peer storage
+// NewPeerStorage 从存储引擎读取已持久化的 Raft 状态，并返回 PeerStorage。
 func NewPeerStorage(engines *engine_util.Engines, region *metapb.Region, regionSched chan<- worker.Task, tag string) (*PeerStorage, error) {
 	log.Debugf("%s creating storage for %s", tag, region.String())
 	raftState, err := meta.InitRaftLocalState(engines.Raft, region)
@@ -86,43 +86,52 @@ func (ps *PeerStorage) InitialState() (eraftpb.HardState, eraftpb.ConfState, err
 	return *raftState.HardState, util.ConfStateFromRegion(ps.region), nil
 }
 
+// 从当前 Regin 的 Raft 存储中, 按索引顺序读取 [low, high) 内的持久化日志.
 func (ps *PeerStorage) Entries(low, high uint64) ([]eraftpb.Entry, error) {
+	// 检查索引范围
 	if err := ps.checkRange(low, high); err != nil || low == high {
 		return nil, err
 	}
+	// 准备结果切片和预期索引
 	buf := make([]eraftpb.Entry, 0, high-low)
 	nextIndex := low
+	// 为这次扫描建立事务和键边界
 	txn := ps.Engines.Raft.NewTransaction(false)
 	defer txn.Discard()
+	// 当前 Region 的索引 low 对应的键
 	startKey := meta.RaftLogKey(ps.region.Id, low)
 	endKey := meta.RaftLogKey(ps.region.Id, high)
 	iter := txn.NewIterator(badger.DefaultIteratorOptions)
 	defer iter.Close()
+	// Seek(): 定位到第一条键大于等于 startKey 的记录. 确认当前位置有效, 再用 Item() 取出记录.
 	for iter.Seek(startKey); iter.Valid(); iter.Next() {
 		item := iter.Item()
 		if bytes.Compare(item.Key(), endKey) >= 0 {
 			break
 		}
+		// 读出存储的字节
 		val, err := item.Value()
 		if err != nil {
 			return nil, err
 		}
 		var entry eraftpb.Entry
+		// 将这些字节解码成一条 Entry 并填入相应字段.
 		if err = entry.Unmarshal(val); err != nil {
 			return nil, err
 		}
-		// May meet gap or has been compacted.
+		// 日志索引可能不连续，或者对应的条目已被压缩清理。
+		// 一旦等于或超过 endKey, 就立即 break.
 		if entry.Index != nextIndex {
 			break
 		}
 		nextIndex++
 		buf = append(buf, entry)
 	}
-	// If we get the correct number of entries, returns.
+	// 读到预期数量的日志条目后，返回这些条目。
 	if len(buf) == int(high-low) {
 		return buf, nil
 	}
-	// Here means we don't fetch enough entries.
+	// 执行到这里说明读到的日志条目数量不足。
 	return nil, raft.ErrUnavailable
 }
 
@@ -186,7 +195,7 @@ func (ps *PeerStorage) Snapshot() (eraftpb.Snapshot, error) {
 		StateType: snap.SnapState_Generating,
 		Receiver:  ch,
 	}
-	// schedule snapshot generate task
+	// 提交快照生成任务。
 	ps.regionSched <- &runner.RegionTaskGen{
 		RegionId: ps.region.GetId(),
 		Notifier: ch,
@@ -208,10 +217,13 @@ func (ps *PeerStorage) SetRegion(region *metapb.Region) {
 
 func (ps *PeerStorage) checkRange(low, high uint64) error {
 	if low > high {
+		// 参数顺序错误
 		return errors.Errorf("low %d is greater than high %d", low, high)
 	} else if low <= ps.truncatedIndex() {
+		// 请求从已被截断的返回开始
 		return raft.ErrCompacted
 	} else if high > ps.raftState.LastIndex+1 {
+		// 上界越界错误.
 		return errors.Errorf("entries' high %d is out of bound, lastIndex %d",
 			high, ps.raftState.LastIndex)
 	}
@@ -254,7 +266,7 @@ func (ps *PeerStorage) clearMeta(kvWB, raftWB *engine_util.WriteBatch) error {
 	return ClearMeta(ps.Engines, kvWB, raftWB, ps.region.Id, ps.raftState.LastIndex)
 }
 
-// Delete all data that is not covered by `new_region`.
+// 删除新 Region 的键范围之外的所有数据。
 func (ps *PeerStorage) clearExtraData(newRegion *metapb.Region) {
 	oldStartKey, oldEndKey := ps.region.GetStartKey(), ps.region.GetEndKey()
 	newStartKey, newEndKey := newRegion.GetStartKey(), newRegion.GetEndKey()
@@ -266,7 +278,7 @@ func (ps *PeerStorage) clearExtraData(newRegion *metapb.Region) {
 	}
 }
 
-// ClearMeta delete stale metadata like raftState, applyState, regionState and raft log entries
+// ClearMeta 删除过期的 Raft 状态、日志应用状态、Region 状态和 Raft 日志条目。
 func ClearMeta(engines *engine_util.Engines, kvWB, raftWB *engine_util.WriteBatch, regionID uint64, lastIndex uint64) error {
 	start := time.Now()
 	kvWB.DeleteMeta(meta.RegionStateKey(regionID))
@@ -304,14 +316,14 @@ func ClearMeta(engines *engine_util.Engines, kvWB, raftWB *engine_util.WriteBatc
 	return nil
 }
 
-// Append the given entries to the raft log and update ps.raftState also delete log entries that will
-// never be committed
+// Append 将给定的条目追加到 Raft 日志并更新 ps.raftState，
+// 同时删除以后不会提交的日志条目。
 func (ps *PeerStorage) Append(entries []eraftpb.Entry, raftWB *engine_util.WriteBatch) error {
 	// Your Code Here (2B).
 	return nil
 }
 
-// Apply the peer with given snapshot
+// ApplySnapshot 将给定的快照应用到当前 Peer。
 func (ps *PeerStorage) ApplySnapshot(snapshot *eraftpb.Snapshot, kvWB *engine_util.WriteBatch, raftWB *engine_util.WriteBatch) (*ApplySnapResult, error) {
 	log.Infof("%v begin to apply snapshot", ps.Tag)
 	snapData := new(rspb.RaftSnapshotData)
@@ -319,19 +331,66 @@ func (ps *PeerStorage) ApplySnapshot(snapshot *eraftpb.Snapshot, kvWB *engine_ut
 		return nil, err
 	}
 
-	// Hint: things need to do here including: update peer storage state like raftState and applyState, etc,
-	// and send RegionTaskApply task to region worker through ps.regionSched, also remember call ps.clearMeta
-	// and ps.clearExtraData to delete stale data
+	// 更新 PeerStorage 中的 raftState、applyState 等状态，
+	// 通过 ps.regionSched 向 Region worker 提交 RegionTaskApply 任务，
+	// 并调用 ps.clearMeta 和 ps.clearExtraData 清理过期数据。
 	// Your Code Here (2C).
 	return nil, nil
 }
 
-// Save memory states to disk.
-// Do not modify ready in this function, this is a requirement to advance the ready object properly later.
+// 将内存中的状态保存到磁盘。
+// 为了让后续的 Advance 正常处理同一个 ready，请勿在此函数中修改它。
 func (ps *PeerStorage) SaveReadyState(ready *raft.Ready) (*ApplySnapResult, error) {
-	// Hint: you may call `Append()` and `ApplySnapshot()` in this function
+	// 可以在此函数中调用 `Append()` 和 `ApplySnapshot()`。
 	// Your Code Here (2B/2C).
-	return nil, nil
+	// 只需要处理这一个函数
+	applysnapresult := &ApplySnapResult{
+		PrevRegion: ps.region,
+	}
+	// 查看 softstate 是否有更新.  可忽略, 先不管
+	// if ready.SoftState != nil {
+	// 	// 有更新, 修改
+	// }
+
+	// 查看 hardstate 是否有更新
+	if !(ready.HardState.Commit == 0 && ready.HardState.Term == 0 && ready.HardState.Vote == 0) {
+		ps.raftState.HardState = &ready.HardState
+	}
+
+	// 写入 Entry 到 badger
+	var wb engine_util.WriteBatch
+	for _, ety := range ready.Entries {
+		key := meta.RaftLogKey(ps.region.Id, ety.Index)
+		err := wb.SetMeta(key, &ety)
+		if err != nil {
+			return nil, err
+		}
+	}
+	num := len(ready.Entries)
+	if num != 0 {
+		lastety := ready.Entries[num-1] // panic: runtime error: index out of range [1] with length 1
+		// 更新 raftlocalstate
+		ps.raftState.LastIndex = lastety.Index
+		ps.raftState.LastTerm = lastety.Term
+
+		// 写入 raftlocalstate 到 raft
+		key := meta.RaftStateKey(ps.region.Id)
+		wb.SetMeta(key, ps.raftState)
+	}
+
+	// lastety := ready.Entries[count-1] // panic: runtime error: index out of range [1] with length 1
+	// // 更新 raftlocalstate
+	// ps.raftState.LastIndex = lastety.Index
+	// ps.raftState.LastTerm = lastety.Term
+
+	// 批量写入
+	err := wb.WriteToDB(ps.Engines.Raft)
+	if err != nil {
+		return nil, err
+	}
+
+	applysnapresult.Region = ps.region
+	return applysnapresult, nil
 }
 
 func (ps *PeerStorage) ClearData() {

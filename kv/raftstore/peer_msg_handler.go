@@ -4,11 +4,15 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/Connor1996/badger"
 	"github.com/Connor1996/badger/y"
+	"github.com/gogo/protobuf/proto"
 	"github.com/pingcap-incubator/tinykv/kv/raftstore/message"
+	"github.com/pingcap-incubator/tinykv/kv/raftstore/meta"
 	"github.com/pingcap-incubator/tinykv/kv/raftstore/runner"
 	"github.com/pingcap-incubator/tinykv/kv/raftstore/snap"
 	"github.com/pingcap-incubator/tinykv/kv/raftstore/util"
+	"github.com/pingcap-incubator/tinykv/kv/util/engine_util"
 	"github.com/pingcap-incubator/tinykv/log"
 	"github.com/pingcap-incubator/tinykv/proto/pkg/metapb"
 	"github.com/pingcap-incubator/tinykv/proto/pkg/raft_cmdpb"
@@ -38,25 +42,152 @@ func newPeerMsgHandler(peer *peer, ctx *GlobalContext) *peerMsgHandler {
 	}
 }
 
+// 再统一处理本轮涉及的 Peer 的 Ready.
+// 该从 Raft 模块获取 Ready，并执行相应操作，例如持久化日志条目、应用已提交的条目，以及通过网络向其他 peer 发送 Raft 消息。
 func (d *peerMsgHandler) HandleRaftReady() {
 	if d.stopped {
 		return
 	}
 	// Your Code Here (2B).
+	// 判断是否有要处理的
+	if !d.RaftGroup.HasReady() {
+		return
+	}
+
+	// 开始处理
+	ready := d.peer.RaftGroup.Ready()
+	_, err := d.peer.peerStorage.SaveReadyState(&ready)
+	if err != nil {
+		return
+	}
+
+	// 发送 Message
+	// fmt.Println("ready.Message len=", len(ready.Messages))
+	for _, msg := range ready.Messages {
+		// 参考 peer.Send → sendRaftMessage
+		toPeer := d.getPeerFromCache(msg.To)
+		if toPeer == nil {
+			fmt.Errorf("failed to lookup recipient peer %v in region %v", msg.To, d.regionId)
+			return
+		}
+		regionepoch := &metapb.RegionEpoch{
+			ConfVer: d.Region().RegionEpoch.ConfVer,
+			Version: d.Region().RegionEpoch.Version,
+		}
+		rlmsg := rspb.RaftMessage{
+			RegionId:    d.regionId,
+			FromPeer:    d.Meta,
+			ToPeer:      toPeer,
+			Message:     &msg,
+			RegionEpoch: regionepoch,
+		}
+		d.ctx.trans.Send(&rlmsg)
+	}
+
+	// 写入 kvdb
+	for _, ety := range ready.CommittedEntries {
+		var request raft_cmdpb.RaftCmdRequest
+		err = proto.Unmarshal(ety.Data, &request)
+
+		var wb engine_util.WriteBatch
+
+		if len(request.Requests) == 0 {
+			// 说明是 noop. 不需要callback, 仅需推荐 applystate 并写入 kvdb 即可
+			// 更新 applystate
+			d.peerStorage.applyState.AppliedIndex = ety.Index
+
+			// 将 applyState 写入 kvdb
+			key := meta.ApplyStateKey(d.regionId)
+			// wb.SetMeta(key, &ety)
+			wb.SetMeta(key, d.peerStorage.applyState)
+
+			// 批量写入
+			err = wb.WriteToDB(d.peerStorage.Engines.Kv)
+			if err != nil {
+				return
+			}
+
+			continue
+		}
+		// var lastkey []byte
+		// var reps raft_cmdpb.RaftCmdResponse
+		reps := newCmdResp()
+		var Txn *badger.Txn
+		for _, req := range request.Requests {
+			response := raft_cmdpb.Response{}
+			switch req.CmdType {
+			case raft_cmdpb.CmdType_Get:
+				// 处理查询操作
+				val, _ := engine_util.GetCF(d.peerStorage.Engines.Kv, req.Get.Cf, req.Get.Key)
+				response.CmdType = raft_cmdpb.CmdType_Get
+				response.Get = &raft_cmdpb.GetResponse{
+					Value: val,
+				}
+				// response.Get.Value = val
+			case raft_cmdpb.CmdType_Put:
+				// 处理插入操作
+				wb.SetCF(req.Put.Cf, req.Put.Key, req.Put.Value)
+				response.CmdType = raft_cmdpb.CmdType_Put
+			case raft_cmdpb.CmdType_Delete:
+				// 处理删除操作
+				wb.DeleteCF(req.Delete.Cf, req.Delete.Key)
+				response.CmdType = raft_cmdpb.CmdType_Delete
+			case raft_cmdpb.CmdType_Snap:
+				// 处理压缩操作. 生成 badger 只读事务作为快照点. 最多一个.
+				response.CmdType = raft_cmdpb.CmdType_Snap
+				Txn = d.peerStorage.Engines.Kv.NewTransaction(false)
+				response.Snap = &raft_cmdpb.SnapResponse{
+					Region: d.Region(),
+				}
+			}
+
+			reps.Responses = append(reps.Responses, &response)
+		}
+
+		// 更新 applystate
+		d.peerStorage.applyState.AppliedIndex = ety.Index
+
+		// 将 applyState 写入 kvdb
+		key := meta.ApplyStateKey(d.regionId)
+		// wb.SetMeta(key, &ety)
+		wb.SetMeta(key, d.peerStorage.applyState)
+
+		// 批量写入
+		err = wb.WriteToDB(d.peerStorage.Engines.Kv)
+		if err != nil {
+			return
+		}
+
+		// 匹配并回复消息
+		for _, p := range d.proposals {
+			if p.term == ety.Term && p.index == ety.Index {
+				p.cb.Txn = Txn
+				p.cb.Resp = reps
+				p.cb.Done(reps)
+				break
+			}
+		}
+	}
+
+	d.peer.RaftGroup.Advance(ready)
+
 }
 
+// 先批量处理 Raft 消息, 让 Raft 内部状态发生变化
 func (d *peerMsgHandler) HandleMsg(msg message.Msg) {
 	switch msg.Type {
 	case message.MsgTypeRaftMessage:
 		raftMsg := msg.Data.(*rspb.RaftMessage)
+		// 处理其他节点发送过来的 Raft 协议消息，最终调用 RawNode.Step()
 		if err := d.onRaftMsg(raftMsg); err != nil {
 			log.Errorf("%s handle raft message error %v", d.Tag, err)
 		}
 	case message.MsgTypeRaftCmd:
+		// 封装来自客户端的请求
 		raftCMD := msg.Data.(*message.MsgRaftCmd)
-		d.proposeRaftCommand(raftCMD.Request, raftCMD.Callback)
+		d.proposeRaftCommand(raftCMD.Request, raftCMD.Callback) // 检查客户端请求，序列化命令并提交给 Raft。
 	case message.MsgTypeTick:
-		d.onTick()
+		d.onTick() // 推进逻辑时钟，间接触发选举和心跳。
 	case message.MsgTypeSplitRegion:
 		split := msg.Data.(*message.MsgSplitRegion)
 		log.Infof("%s on split with %v", d.Tag, split.SplitKey)
@@ -71,6 +202,7 @@ func (d *peerMsgHandler) HandleMsg(msg message.Msg) {
 	}
 }
 
+// TinyKV 在提出 Raft 命令之前做的校验.
 func (d *peerMsgHandler) preProposeRaftCommand(req *raft_cmdpb.RaftCmdRequest) error {
 	// Check store_id, make sure that the msg is dispatched to the right place.
 	if err := util.CheckStoreID(req, d.storeID()); err != nil {
@@ -107,6 +239,7 @@ func (d *peerMsgHandler) preProposeRaftCommand(req *raft_cmdpb.RaftCmdRequest) e
 	return err
 }
 
+// 处理客户端请求
 func (d *peerMsgHandler) proposeRaftCommand(msg *raft_cmdpb.RaftCmdRequest, cb *message.Callback) {
 	err := d.preProposeRaftCommand(msg)
 	if err != nil {
@@ -114,6 +247,29 @@ func (d *peerMsgHandler) proposeRaftCommand(msg *raft_cmdpb.RaftCmdRequest, cb *
 		return
 	}
 	// Your Code Here (2B).
+	// MsgPropose 类型
+	date, err := proto.Marshal(msg)
+	if err != nil {
+		cb.Done(ErrResp(err))
+		return
+	}
+	err = d.RaftGroup.Propose(date)
+	if err != nil {
+		cb.Done(ErrResp(err))
+		return
+	}
+
+	// 将回调任务交接给 HandleRaftReady()
+	index, err := d.peerStorage.LastIndex()
+	proposal := proposal{
+		index: index + 1, // 当前 request 会在当前日志追加, 故索引+1
+		term:  d.RaftGroup.Raft.Term,
+		cb:    cb,
+	}
+	d.peer.proposals = append(d.peer.proposals, &proposal)
+
+	// 成功响应要等日志提交并应用后才返回
+	d.HandleRaftReady()
 }
 
 func (d *peerMsgHandler) onTick() {
@@ -121,15 +277,19 @@ func (d *peerMsgHandler) onTick() {
 		return
 	}
 	d.ticker.tickClock()
+	// 推进 Raft 的选举和组内心跳计时
 	if d.ticker.isOnTick(PeerTickRaft) {
 		d.onRaftBaseTick()
 	}
+	// leader 检查已应用的日志是否积累到阈值, 达到条件是提出 CompactLog 命令
 	if d.ticker.isOnTick(PeerTickRaftLogGC) {
 		d.onRaftGCLogTick()
 	}
+	// leader 向 Scheduler 汇报 Region 的元数据和状态
 	if d.ticker.isOnTick(PeerTickSchedulerHeartbeat) {
 		d.onSchedulerHeartbeatTick()
 	}
+	// leader 在满足条件时, 把 Region 分裂检查交给后台 worker
 	if d.ticker.isOnTick(PeerTickSplitRegionCheck) {
 		d.onSplitRegionCheckTick()
 	}
@@ -161,7 +321,10 @@ func (d *peerMsgHandler) ScheduleCompactLog(truncatedIndex uint64) {
 	d.ctx.raftLogGCTaskSender <- raftLogGCTask
 }
 
+// Pegion peer 接收其他 peer 的 Raft 协议消息的入口.
+// 用 RaftMessage 中的信息判断消息能否交给本地 Raft, 最后把内部的 eraftpb.Message 传给 Step()
 func (d *peerMsgHandler) onRaftMsg(msg *rspb.RaftMessage) error {
+	// 记录消息, 检查本地 peer 是否处理
 	log.Debugf("%s handle raft message %s from %d to %d",
 		d.Tag, msg.GetMessage().GetMsgType(), msg.GetFromPeer().GetId(), msg.GetToPeer().GetId())
 	if !d.validateRaftMessage(msg) {
@@ -170,14 +333,18 @@ func (d *peerMsgHandler) onRaftMsg(msg *rspb.RaftMessage) error {
 	if d.stopped {
 		return nil
 	}
+
+	// 处理 tombstone 通知
 	if msg.GetIsTombstone() {
 		// we receive a message tells us to remove self.
 		d.handleGCPeerMsg(msg)
 		return nil
 	}
+	// 检查发生方和目标 peer
 	if d.checkMessage(msg) {
 		return nil
 	}
+	// 检查快照, 并清理需要跳过的快照
 	key, err := d.checkSnapshot(msg)
 	if err != nil {
 		return err
@@ -194,6 +361,7 @@ func (d *peerMsgHandler) onRaftMsg(msg *rspb.RaftMessage) error {
 		d.ctx.snapMgr.DeleteSnapshot(*key, s, false)
 		return nil
 	}
+	// 交给 Raft, 再检查发送方是否追上.
 	d.insertPeerCache(msg.GetFromPeer())
 	err = d.RaftGroup.Step(*msg.GetMessage())
 	if err != nil {
@@ -223,9 +391,9 @@ func (d *peerMsgHandler) validateRaftMessage(msg *rspb.RaftMessage) bool {
 	return true
 }
 
-/// Checks if the message is sent to the correct peer.
-///
-/// Returns true means that the message can be dropped silently.
+// / Checks if the message is sent to the correct peer.
+// /
+// / Returns true means that the message can be dropped silently.
 func (d *peerMsgHandler) checkMessage(msg *rspb.RaftMessage) bool {
 	fromEpoch := msg.GetRegionEpoch()
 	isVoteMsg := util.IsVoteMessage(msg.Message)
