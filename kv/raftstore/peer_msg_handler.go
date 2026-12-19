@@ -64,6 +64,7 @@ func (d *peerMsgHandler) HandleRaftReady() {
 	// 发送 Message
 	// fmt.Println("ready.Message len=", len(ready.Messages))
 	for _, msg := range ready.Messages {
+		msg := msg // 在当前迭代分配一块信息内存
 		// 参考 peer.Send → sendRaftMessage
 		toPeer := d.getPeerFromCache(msg.To)
 		if toPeer == nil {
@@ -74,7 +75,9 @@ func (d *peerMsgHandler) HandleRaftReady() {
 			ConfVer: d.Region().RegionEpoch.ConfVer,
 			Version: d.Region().RegionEpoch.Version,
 		}
-		rlmsg := rspb.RaftMessage{
+
+		var rlmsg rspb.RaftMessage // fix: 强制分配新内存
+		rlmsg = rspb.RaftMessage{
 			RegionId:    d.regionId,
 			FromPeer:    d.Meta,
 			ToPeer:      toPeer,
@@ -91,24 +94,24 @@ func (d *peerMsgHandler) HandleRaftReady() {
 
 		var wb engine_util.WriteBatch
 
-		if len(request.Requests) == 0 {
-			// 说明是 noop. 不需要callback, 仅需推荐 applystate 并写入 kvdb 即可
-			// 更新 applystate
-			d.peerStorage.applyState.AppliedIndex = ety.Index
+		// if len(request.Requests) == 0 {
+		// 	// 说明是 noop. 不需要callback, 仅需推荐 applystate 并写入 kvdb 即可
+		// 	// 更新 applystate
+		// 	d.peerStorage.applyState.AppliedIndex = ety.Index
 
-			// 将 applyState 写入 kvdb
-			key := meta.ApplyStateKey(d.regionId)
-			// wb.SetMeta(key, &ety)
-			wb.SetMeta(key, d.peerStorage.applyState)
+		// 	// 将 applyState 写入 kvdb
+		// 	key := meta.ApplyStateKey(d.regionId)
+		// 	// wb.SetMeta(key, &ety)
+		// 	wb.SetMeta(key, d.peerStorage.applyState)
 
-			// 批量写入
-			err = wb.WriteToDB(d.peerStorage.Engines.Kv)
-			if err != nil {
-				return
-			}
+		// 	// 批量写入
+		// 	err = wb.WriteToDB(d.peerStorage.Engines.Kv)
+		// 	if err != nil {
+		// 		return
+		// 	}
 
-			continue
-		}
+		// 	continue
+		// }
 		// var lastkey []byte
 		// var reps raft_cmdpb.RaftCmdResponse
 		reps := newCmdResp()
@@ -160,11 +163,14 @@ func (d *peerMsgHandler) HandleRaftReady() {
 
 		// 匹配并回复消息
 		for _, p := range d.proposals {
-			if p.term == ety.Term && p.index == ety.Index {
-				p.cb.Txn = Txn
-				p.cb.Resp = reps
-				p.cb.Done(reps)
-				break
+			if p.index == ety.Index {
+				if p.term == ety.Term {
+					p.cb.Txn = Txn
+					p.cb.Resp = reps
+					p.cb.Done(reps)
+				} else {
+					p.cb.Done(ErrRespStaleCommand(ety.Term))
+				}
 			}
 		}
 	}
@@ -260,9 +266,11 @@ func (d *peerMsgHandler) proposeRaftCommand(msg *raft_cmdpb.RaftCmdRequest, cb *
 	}
 
 	// 将回调任务交接给 HandleRaftReady()
-	index, err := d.peerStorage.LastIndex()
+	// index, err := d.peerStorage.LastIndex()
+	// fix: 读取内存中的日志索引
+	index := d.RaftGroup.Raft.RaftLog.LastIndex()
 	proposal := proposal{
-		index: index + 1, // 当前 request 会在当前日志追加, 故索引+1
+		index: index, // 已经过 Propose, 直接使用读取到的值即可
 		term:  d.RaftGroup.Raft.Term,
 		cb:    cb,
 	}

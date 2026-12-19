@@ -376,6 +376,11 @@ func (ps *PeerStorage) SaveReadyState(ready *raft.Ready) (*ApplySnapResult, erro
 		// 写入 raftlocalstate 到 raft
 		key := meta.RaftStateKey(ps.region.Id)
 		wb.SetMeta(key, ps.raftState)
+	} else {
+		// fix(P1): 确保没有新增日志时 HardState 也能持久化.
+		// 没有 entry 时仅写入 raftlocalstate
+		key := meta.RaftStateKey(ps.region.Id)
+		wb.SetMeta(key, ps.raftState)
 	}
 
 	// lastety := ready.Entries[count-1] // panic: runtime error: index out of range [1] with length 1

@@ -165,6 +165,9 @@ func newRaft(c *Config) *Raft {
 	}
 	// Your Code Here (2A).
 	raftlog := newLog(c.Storage)
+	if c.Applied != 0 {
+		raftlog.applied = c.Applied
+	}
 
 	// 随机的选举超时时间
 	nBig, err := rand.Int(rand.Reader, big.NewInt(9))
@@ -258,11 +261,13 @@ func (r *Raft) sendHeartbeat(to uint64) {
 	DEPrintf("sendHeartbeat: %d[%s] 向 %d 发送心跳\n", r.id, r.State, to)
 	// Your Code Here (2A).
 	// 先生成 MsgBeat 再有 MsgHeartbeat. 类似 MsgHub.
+	commit := min(r.Prs[to].Match, r.RaftLog.committed)
 	msg := pb.Message{
 		MsgType: pb.MessageType_MsgHeartbeat,
 		To:      to,
 		From:    r.id,
 		Term:    r.Term,
+		Commit:  commit,
 	}
 
 	r.msgs = append(r.msgs, msg)
@@ -631,10 +636,13 @@ func (r *Raft) handleAppendEntries(m pb.Message) {
 
 	r.electionElapsed = 0
 	if m.Term >= r.Term {
-		r.Term = m.Term
-		msg.Term = r.Term
+		// r.Term = m.Term  // fix: 后续 becomeFollower 中 Vote 都不会清除
+		// msg.Term = r.Term
 		// 候选者退位: 任期大于等于当前任期, 就变为跟随者
 		r.becomeFollower(m.Term, m.From)
+
+		r.Term = m.Term
+		msg.Term = r.Term
 
 		// if len(m.Entries) == 0 {
 		// 	// 处理广播: 推进 commited
@@ -653,7 +661,7 @@ func (r *Raft) handleAppendEntries(m pb.Message) {
 			DLPrintf("本地日志太短, 拒绝\n")
 			// lastIndex < preLogIndex: 说明 Leader 中 Next 错误, 需要回退
 			msg.Reject = true
-			msg.Index = curlastIndex
+			msg.Index = curlastIndex + 1 // fix: 修改为 "关于下一次 Next 的提示".
 			msg.LogTerm = curlastTerm
 			r.msgs = append(r.msgs, msg)
 
@@ -747,9 +755,9 @@ func (r *Raft) handleAppendEntries(m pb.Message) {
 		// 第一次匹配: 这个位置有日志, 但任期不同
 		DLPrintf("%d 日志匹配不通过❌️\n", r.id)
 
-		// 回复, 并告知领导者目前冲突的位置
+		// 回复, 并告知领导者目前冲突的位置.  fix: 统一为关于下一次 Next 的提示.
 		msg.Reject = true
-		msg.Index = m.Index
+		msg.Index = m.Index // fix: 当前位置冲突, 提示从前一个位置重新发送日志. m.Index 本身就是Next的前一个
 		msg.LogTerm = term
 
 		r.msgs = append(r.msgs, msg)
@@ -769,22 +777,32 @@ func (r *Raft) handleAppendResponse(m pb.Message) {
 	// 判断跟随者是否添加日志
 	if m.Reject {
 		// 拒绝, 说明日志太多, 重新发送.  bug: lastindex冲突时会与日志远远落后重复判断, 故要-1
-		if r.Prs[m.From].Next-1 > m.Index {
-			// 跟随者远远落后, 更新 Next 并重新发送.  先使用 --
-			DLPrintf("AppendResponse:  %d 的日志远远落后, 快速回退到跟随者LastIndex() = %d 重新发送\n", m.From, m.Index)
-			r.Prs[m.From].Next = m.Index + 1 // m.Index 是远远落后的最后一个日志, 应该用于 Match
-			r.sendAppend(m.From)
+		// fix: m.Index 表示期望从当前 Next 发送日志.
+		// if r.Prs[m.From].Next-1 > m.Index {
+		// 	// 跟随者远远落后, 更新 Next 并重新发送.  快速回退逻辑
+		// 	DLPrintf("AppendResponse:  %d 的日志远远落后, 快速回退到跟随者LastIndex() = %d 重新发送\n", m.From, m.Index)
+		// 	r.Prs[m.From].Next = m.Index + 1 // m.Index 是远远落后的最后一个日志, 应该用于 Match
+		// 	r.sendAppend(m.From)
+		// 	return
+		// }
+
+		// DLPrintf("AppendResponse: Leader 对 %d 的日志匹配不通过, 需要逐个回退\n", m.From)
+		// r.Prs[m.From].Next--
+
+		// fix: m.Index 在拒绝中表示 "关于下一次 Next 的提示"
+		match := r.Prs[m.From].Match
+		next := r.Prs[m.From].Next
+		if m.Index < match+1 || m.Index >= next {
 			return
 		}
-
-		DLPrintf("AppendResponse: Leader 对 %d 的日志匹配不通过, 需要逐个回退\n", m.From)
-		r.Prs[m.From].Next--
+		r.Prs[m.From].Next = m.Index
 		r.sendAppend(m.From)
 	} else {
 		DLPrintf("AppendResponse: %d 追加日志成功, m.Index = %d\n", m.From, m.Index)
 		// 同意, 推进对应 Prs 信息
-		r.Prs[m.From].Match = m.Index
-		r.Prs[m.From].Next = m.Index + 1
+		// fix: 防止同一任期旧的响应直接降低 Match
+		r.Prs[m.From].Match = max(r.Prs[m.From].Match, m.Index)
+		r.Prs[m.From].Next = r.Prs[m.From].Match + 1
 
 		// 重算 commit, 根据 Prs.Next 推进
 		r.pushCommitted()
@@ -865,12 +883,17 @@ func (r *Raft) handleHeartbeat(m pb.Message) {
 	// 可能要更新一些数据或进行一些判断处理
 	if m.Term >= r.Term {
 		r.becomeFollower(m.Term, m.From)
+		r.Term = m.Term
 
+		// add: 推进 commit. 防止最后一次追加日志committed变更信息丢失.
+		if m.Commit > r.RaftLog.committed {
+			r.RaftLog.committed = min(m.Commit, r.RaftLog.LastIndex())
+		}
 		DEPrintf("== 接受心跳并回复\n")
 
 		// 用 index 代替 committed ?
 		msg.Commit = r.RaftLog.committed
-
+		msg.Term = r.Term
 		r.msgs = append(r.msgs, msg)
 		return
 	}
@@ -883,14 +906,19 @@ func (r *Raft) handleHeartbeatResponse(m pb.Message) {
 		return
 	}
 
-	// if m.Term < r.Term {
-	// 	// 说明是旧的消息, 不处理
-	// 	return
+	if m.Term < r.Term {
+		// 说明是旧的消息, 不处理
+		return
+	}
+
+	// 判断 commit.  fix: 没达成共识前, committed 都相同, 导致 Leader 中的新日志无法发送.
+	// if m.Commit < r.RaftLog.committed {
+	// 	DLPrintf("%d 的 committed 落后, 发送追加日志", r.id, m.From)
+	// 	r.sendAppend(m.From)
 	// }
 
-	// 判断 commit
-	if m.Commit < r.RaftLog.committed {
-		DLPrintf("%d 的 committed 落后, 发送追加日志", r.id, m.From)
+	if r.State == StateLeader && r.Prs[m.From].Match < r.RaftLog.LastIndex() {
+		DLPrintf("%d 的 committed 落后, 发送追加日志", m.From)
 		r.sendAppend(m.From)
 	}
 
@@ -1061,9 +1089,14 @@ func (r *Raft) handleRequestVote(m pb.Message) {
 }
 
 func (r *Raft) handleRequestVoteResponse(m pb.Message) {
-	if m.Reject && r.Term < m.Term {
+	if r.Term < m.Term {
 		// 有任期更大的候选者或领导人, 故转为跟随者
 		r.becomeFollower(m.Term, None)
+		return
+	}
+
+	if r.Term > m.Term {
+		// fix: 避免旧任期的响应
 		return
 	}
 
