@@ -92,28 +92,8 @@ func (d *peerMsgHandler) HandleRaftReady() {
 		var request raft_cmdpb.RaftCmdRequest
 		err = proto.Unmarshal(ety.Data, &request)
 
-		var wb engine_util.WriteBatch
+		var kvwb engine_util.WriteBatch
 
-		// if len(request.Requests) == 0 {
-		// 	// 说明是 noop. 不需要callback, 仅需推荐 applystate 并写入 kvdb 即可
-		// 	// 更新 applystate
-		// 	d.peerStorage.applyState.AppliedIndex = ety.Index
-
-		// 	// 将 applyState 写入 kvdb
-		// 	key := meta.ApplyStateKey(d.regionId)
-		// 	// wb.SetMeta(key, &ety)
-		// 	wb.SetMeta(key, d.peerStorage.applyState)
-
-		// 	// 批量写入
-		// 	err = wb.WriteToDB(d.peerStorage.Engines.Kv)
-		// 	if err != nil {
-		// 		return
-		// 	}
-
-		// 	continue
-		// }
-		// var lastkey []byte
-		// var reps raft_cmdpb.RaftCmdResponse
 		reps := newCmdResp()
 		var Txn *badger.Txn
 		for _, req := range request.Requests {
@@ -129,11 +109,11 @@ func (d *peerMsgHandler) HandleRaftReady() {
 				// response.Get.Value = val
 			case raft_cmdpb.CmdType_Put:
 				// 处理插入操作
-				wb.SetCF(req.Put.Cf, req.Put.Key, req.Put.Value)
+				kvwb.SetCF(req.Put.Cf, req.Put.Key, req.Put.Value)
 				response.CmdType = raft_cmdpb.CmdType_Put
 			case raft_cmdpb.CmdType_Delete:
 				// 处理删除操作
-				wb.DeleteCF(req.Delete.Cf, req.Delete.Key)
+				kvwb.DeleteCF(req.Delete.Cf, req.Delete.Key)
 				response.CmdType = raft_cmdpb.CmdType_Delete
 			case raft_cmdpb.CmdType_Snap:
 				// 处理压缩操作. 生成 badger 只读事务作为快照点. 最多一个.
@@ -147,23 +127,34 @@ func (d *peerMsgHandler) HandleRaftReady() {
 			reps.Responses = append(reps.Responses, &response)
 		}
 
+		// 处理 CompactLogRequest
+		if request.AdminRequest != nil && request.AdminRequest.CmdType == raft_cmdpb.AdminCmdType_CompactLog {
+			// doc: CompactLogRequest 修改的是元数据，即更新位于 RaftApplyState 中的 RaftTruncatedState
+			compactIndex := request.AdminRequest.CompactLog.CompactIndex
+			d.peer.peerStorage.applyState.TruncatedState.Index = compactIndex
+			d.peer.peerStorage.applyState.TruncatedState.Term = request.AdminRequest.CompactLog.CompactTerm
+
+			// 再通过 ScheduleCompactLog 向 raftlog-gc worker 调度一个任务
+			d.ScheduleCompactLog(compactIndex)
+		}
+
 		// 更新 applystate
 		d.peerStorage.applyState.AppliedIndex = ety.Index
 
 		// 将 applyState 写入 kvdb
 		key := meta.ApplyStateKey(d.regionId)
 		// wb.SetMeta(key, &ety)
-		wb.SetMeta(key, d.peerStorage.applyState)
+		kvwb.SetMeta(key, d.peerStorage.applyState)
 
 		// 批量写入
-		err = wb.WriteToDB(d.peerStorage.Engines.Kv)
+		err = kvwb.WriteToDB(d.peerStorage.Engines.Kv)
 		if err != nil {
 			return
 		}
 
 		// 匹配并回复消息
 		for _, p := range d.proposals {
-			if p.index == ety.Index {
+			if p.index == ety.Index && p.cb != nil {
 				if p.term == ety.Term {
 					p.cb.Txn = Txn
 					p.cb.Resp = reps
@@ -318,6 +309,7 @@ func (d *peerMsgHandler) onRaftBaseTick() {
 	d.ticker.schedule(PeerTickRaft)
 }
 
+// 应该通过此函数向 raftlog-gc worker 调度一个任务.
 func (d *peerMsgHandler) ScheduleCompactLog(truncatedIndex uint64) {
 	raftLogGCTask := &runner.RaftLogGCTask{
 		RaftEngine: d.ctx.engine.Raft,
@@ -579,21 +571,27 @@ func (d *peerMsgHandler) findSiblingRegion() (result *metapb.Region) {
 	return
 }
 
+// 日志 gc 的触发点: leader 定期检查 Raft 日志是否积压到阈值.
+// 若到了, 就通过 Raft 提出一条 CompactLog 管理命令, 让所有成员在一致的日志位置上压缩日志.
 func (d *peerMsgHandler) onRaftGCLogTick() {
+	// 安排下一次触发 + 只让 leader 发起
 	d.ticker.schedule(PeerTickRaftLogGC)
 	if !d.IsLeader() {
 		return
 	}
 
+	// 判断积压量是否达到阈值
 	appliedIdx := d.peerStorage.AppliedIndex()
 	firstIdx, _ := d.peerStorage.FirstIndex()
 	var compactIdx uint64
+	// 两者之差就是: 上次压缩之后又攒了多少条日志.  只有已经 apply 到状态机的日志才能被安全丢弃.
 	if appliedIdx > firstIdx && appliedIdx-firstIdx >= d.ctx.cfg.RaftLogGcCountLimit {
 		compactIdx = appliedIdx
 	} else {
 		return
 	}
 
+	// 压缩点回退一条.  保守做法, 保留最近一条已应用日志, 避免边界情形.
 	y.Assert(compactIdx > 0)
 	compactIdx -= 1
 	if compactIdx < firstIdx {
@@ -601,6 +599,8 @@ func (d *peerMsgHandler) onRaftGCLogTick() {
 		return
 	}
 
+	// 取 (compactIdx, term). 必须记对应的 term, 两种一起构成 RaftTruncateState.
+	// 同日志条目/快照元数据中 (index, term) 语义一致: Raft 的日志匹配是按照 (index, term) 的, 可充当 哨兵 或 基准点
 	term, err := d.RaftGroup.Raft.RaftLog.Term(compactIdx)
 	if err != nil {
 		log.Fatalf("appliedIdx: %d, firstIdx: %d, compactIdx: %d", appliedIdx, firstIdx, compactIdx)

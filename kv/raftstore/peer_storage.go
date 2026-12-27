@@ -160,8 +160,11 @@ func (ps *PeerStorage) FirstIndex() (uint64, error) {
 	return ps.truncatedIndex() + 1, nil
 }
 
+// 负责在 leader 需要给落后的 follower 发快照时, 异步地提供一份快照.
+// 其本身不直接扫描数据, 而是把生成任务交给后台 region worker, 并用状态机管理 正在生成/结果已返回/重试 过程
 func (ps *PeerStorage) Snapshot() (eraftpb.Snapshot, error) {
 	var snapshot eraftpb.Snapshot
+	// 若已有生成任务在跑: 非阻塞地收结果
 	if ps.snapState.StateType == snap.SnapState_Generating {
 		select {
 		case s := <-ps.snapState.Receiver:
@@ -169,10 +172,14 @@ func (ps *PeerStorage) Snapshot() (eraftpb.Snapshot, error) {
 				snapshot = *s
 			}
 		default:
+			// 还没生成好, 下次调用还会继续轮询同一个 channel, 不会重复下发任务
 			return snapshot, raft.ErrSnapshotTemporarilyUnavailable
 		}
+		// 收到结果后把状态置回 Relax, 表示这一轮生成已经结束
 		ps.snapState.StateType = snap.SnapState_Relax
+		// 校验生成结果
 		if snapshot.GetMetadata() != nil {
+			// 有元数据说明快照本身生成了. 先将重试计数清零, 再调用 validateSnap 做有效性检查.
 			ps.snapTriedCnt = 0
 			if ps.validateSnap(&snapshot) {
 				return snapshot, nil
@@ -182,20 +189,24 @@ func (ps *PeerStorage) Snapshot() (eraftpb.Snapshot, error) {
 		}
 	}
 
+	// 失败次数上限
 	if ps.snapTriedCnt >= 5 {
 		err := errors.Errorf("failed to get snapshot after %d times", ps.snapTriedCnt)
 		ps.snapTriedCnt = 0
 		return snapshot, err
 	}
 
+	// 发起新的生成任务
 	log.Infof("%s requesting snapshot", ps.Tag)
 	ps.snapTriedCnt++
+	// 每次尝试都新建一个带缓冲 1 的 ch, 把 snapstate 更新为 生成中.
 	ch := make(chan *eraftpb.Snapshot, 1)
 	ps.snapState = snap.SnapState{
 		StateType: snap.SnapState_Generating,
 		Receiver:  ch,
 	}
-	// 提交快照生成任务。
+	// 提交快照生成任务。  向 region worker 中生成快照并应用快照.
+	// 把 channel 作为 Notifier 随 RegionTaskGen 任务发给 region worker.
 	ps.regionSched <- &runner.RegionTaskGen{
 		RegionId: ps.region.GetId(),
 		Notifier: ch,
@@ -327,15 +338,71 @@ func (ps *PeerStorage) Append(entries []eraftpb.Entry, raftWB *engine_util.Write
 func (ps *PeerStorage) ApplySnapshot(snapshot *eraftpb.Snapshot, kvWB *engine_util.WriteBatch, raftWB *engine_util.WriteBatch) (*ApplySnapResult, error) {
 	log.Infof("%v begin to apply snapshot", ps.Tag)
 	snapData := new(rspb.RaftSnapshotData)
+	// 快照附带的 raftstore 层元数据信封，不是 KV 状态数据本身。KV 状态数据在单独的 SST 快照文件里
 	if err := snapData.Unmarshal(snapshot.Data); err != nil {
 		return nil, err
 	}
 
-	// 更新 PeerStorage 中的 raftState、applyState 等状态，
-	// 通过 ps.regionSched 向 Region worker 提交 RegionTaskApply 任务，
-	// 并调用 ps.clearMeta 和 ps.clearExtraData 清理过期数据。
 	// Your Code Here (2C).
-	return nil, nil
+	applysnapresult := &ApplySnapResult{
+		PrevRegion: ps.region,
+	}
+
+	// 更新 PeerStorage 中的 raftState、applyState 等状态.
+	ps.raftState.LastIndex = snapshot.Metadata.Index
+	ps.raftState.LastTerm = snapshot.Metadata.Term
+
+	ps.applyState.AppliedIndex = snapshot.Metadata.Index
+
+	ps.applyState.TruncatedState.Index = snapshot.Metadata.Index
+	ps.applyState.TruncatedState.Term = snapshot.Metadata.Term
+	// 将上述状态持久化.
+	// 写入 raftlocalstate 到 raft
+	key := meta.RaftStateKey(ps.region.Id)
+	raftWB.SetMeta(key, ps.raftState)
+	err := raftWB.WriteToDB(ps.Engines.Raft)
+	if err != nil {
+		return nil, err
+	}
+
+	// 将 applyState 写入 kvdb
+	key = meta.ApplyStateKey(ps.region.Id)
+	kvWB.SetMeta(key, ps.applyState)
+	err = kvWB.WriteToDB(ps.Engines.Kv)
+	if err != nil {
+		return nil, err
+	}
+
+	// 并调用 ps.clearMeta 和 ps.clearExtraData 清理过期数据。
+	ps.clearMeta(kvWB, raftWB)
+	ps.clearExtraData(ps.region)
+
+	// 通过 ps.regionSched 向 Region worker 提交 RegionTaskApply 任务.
+	// sz := len(snapData.Data)
+	done := make(chan bool)
+	// fmt.Printf("snapdate.Data len = %d, data = %d\n", sz, len(snapshot.Data))
+	SnapPrintf("发送 RegionTaskApply 任务\n")
+	task := &runner.RegionTaskApply{
+		RegionId: ps.region.Id,
+		Notifier: done,
+		SnapMeta: snapshot.Metadata,
+		StartKey: ps.region.StartKey,
+		EndKey:   ps.region.EndKey,
+	}
+	ps.regionSched <- task
+
+	res := <-done // 阻塞等待完成.
+
+	if !res {
+		return nil, err
+	}
+
+	ps.region = snapData.Region
+	applysnapresult.Region = ps.region
+
+	SnapPrintf("RegionTaskApply 任务完成\n")
+
+	return applysnapresult, nil
 }
 
 // 将内存中的状态保存到磁盘。
@@ -352,22 +419,30 @@ func (ps *PeerStorage) SaveReadyState(ready *raft.Ready) (*ApplySnapResult, erro
 	// 	// 有更新, 修改
 	// }
 
+	var kvwb engine_util.WriteBatch
+	var raftwb engine_util.WriteBatch // 后续还要使用
+	// 处理 snapshot
+	if len(ready.Snapshot.Data) > 0 {
+		applysnapresult, _ = ps.ApplySnapshot(&ready.Snapshot, &kvwb, &raftwb)
+		SnapPrintf("applysnapshot over. ready.Entries len = %d\n", len(ready.Entries))
+	}
+
 	// 查看 hardstate 是否有更新
 	if !(ready.HardState.Commit == 0 && ready.HardState.Term == 0 && ready.HardState.Vote == 0) {
 		ps.raftState.HardState = &ready.HardState
 	}
 
 	// 写入 Entry 到 badger
-	var wb engine_util.WriteBatch
 	for _, ety := range ready.Entries {
 		key := meta.RaftLogKey(ps.region.Id, ety.Index)
-		err := wb.SetMeta(key, &ety)
+		err := raftwb.SetMeta(key, &ety)
 		if err != nil {
 			return nil, err
 		}
 	}
 	num := len(ready.Entries)
 	if num != 0 {
+		SnapPrintf("savereadystate: num = %d, 更新 raftlocalstate\n", num)
 		lastety := ready.Entries[num-1] // panic: runtime error: index out of range [1] with length 1
 		// 更新 raftlocalstate
 		ps.raftState.LastIndex = lastety.Index
@@ -375,27 +450,53 @@ func (ps *PeerStorage) SaveReadyState(ready *raft.Ready) (*ApplySnapResult, erro
 
 		// 写入 raftlocalstate 到 raft
 		key := meta.RaftStateKey(ps.region.Id)
-		wb.SetMeta(key, ps.raftState)
+		raftwb.SetMeta(key, ps.raftState)
 	} else {
 		// fix(P1): 确保没有新增日志时 HardState 也能持久化.
 		// 没有 entry 时仅写入 raftlocalstate
 		key := meta.RaftStateKey(ps.region.Id)
-		wb.SetMeta(key, ps.raftState)
+		raftwb.SetMeta(key, ps.raftState)
 	}
 
-	// lastety := ready.Entries[count-1] // panic: runtime error: index out of range [1] with length 1
-	// // 更新 raftlocalstate
-	// ps.raftState.LastIndex = lastety.Index
-	// ps.raftState.LastTerm = lastety.Term
-
 	// 批量写入
-	err := wb.WriteToDB(ps.Engines.Raft)
+	err := raftwb.WriteToDB(ps.Engines.Raft)
 	if err != nil {
 		return nil, err
 	}
 
 	applysnapresult.Region = ps.region
 	return applysnapresult, nil
+}
+
+const Debug = true
+const DebugElection = false
+const DebugLog = false
+const DebugSnap = false
+const DebugRaw = false
+
+func DEPrintf(format string, a ...interface{}) {
+	if Debug && DebugElection {
+		// log.Printf(format, a...)
+		fmt.Printf("\x1b[31m"+format+"\x1b[0m", a...)
+	}
+}
+
+func DLPrintf(format string, a ...interface{}) {
+	if Debug && DebugLog {
+		fmt.Printf("\x1b[36m"+format+"\x1b[0m", a...)
+	}
+}
+
+func DRPrintf(format string, a ...interface{}) {
+	if Debug && DebugRaw {
+		fmt.Printf("\x1b[36m"+format+"\x1b[0m", a...)
+	}
+}
+
+func SnapPrintf(format string, a ...interface{}) {
+	if Debug && DebugSnap {
+		fmt.Printf("\x1b[36m"+format+"\x1b[0m", a...)
+	}
 }
 
 func (ps *PeerStorage) ClearData() {

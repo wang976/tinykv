@@ -1150,7 +1150,7 @@ func TestSlowNodeRestore2C(t *testing.T) {
 	// trigger a commit
 	nt.send(pb.Message{From: 1, To: 1, MsgType: pb.MessageType_MsgPropose, Entries: []*pb.Entry{{}}})
 	if follower.RaftLog.committed != lead.RaftLog.committed {
-		t.Errorf("follower.committed = %d, want %d", follower.RaftLog.committed, lead.RaftLog.committed)
+		t.Errorf("[%d] follower.committed = %d, want %d", follower.id, follower.RaftLog.committed, lead.RaftLog.committed)
 	}
 }
 

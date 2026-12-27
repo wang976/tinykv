@@ -59,11 +59,12 @@ func newLog(storage Storage) *RaftLog {
 	if lidx == 0 {
 		// 全新
 		return &RaftLog{
-			storage:   storage,
-			committed: 0,
-			applied:   0,
-			stabled:   0,
-			entries:   []pb.Entry{},
+			storage:         storage,
+			committed:       0,
+			applied:         0,
+			stabled:         0,
+			entries:         []pb.Entry{},
+			pendingSnapshot: nil,
 		}
 	}
 
@@ -83,6 +84,33 @@ func newLog(storage Storage) *RaftLog {
 // 以防止内存中的日志条目无限增长。
 func (l *RaftLog) maybeCompact() {
 	// Your Code Here (2C).
+	size := len(l.entries)
+	if size == 0 {
+		return
+	}
+	idx, err := l.storage.FirstIndex()
+	if err != nil {
+		return
+	}
+
+	if l.pendingSnapshot != nil {
+		SnapPrintf("compact: 有 snapshot 还未完全应用\n")
+		idx = l.pendingSnapshot.Metadata.Index + 1
+	}
+	SnapPrintf("compact: baseidx = %d, len = %d, 内存中第一个日志的Index = %d\n", idx, len(l.entries), l.entries[0].Index)
+
+	// snapsnot 中的最高索引可能在entries中, 也可能在其前面
+	// 分为三种情形: 裁剪、清空、无事发生
+	if l.entries[size-1].Index < idx {
+		SnapPrintf("compact: 清空内存中的日志条目\n")
+		l.entries = l.entries[:0]
+	} else if l.entries[0].Index > idx {
+		// 无事发生
+	} else {
+		SnapPrintf("compact: 裁剪内存中的日志条目\n")
+		// fmt.Printf("idx = %d, [0].Index = %d, size = %d\n", idx, l.entries[0].Index, size)
+		l.entries = l.entries[idx-l.entries[0].Index:]
+	}
 }
 
 // allEntries 返回所有尚未被压缩清理的日志条目。
@@ -106,6 +134,11 @@ func (l *RaftLog) unstableEntries() []pb.Entry {
 	}
 	// baseidx-- // 此时为占位符索引
 
+	if l.pendingSnapshot != nil {
+		SnapPrintf("unstalbeEntries: 有 snapshot 还未完全应用\n")
+		baseidx = l.pendingSnapshot.Metadata.Index + 1
+	}
+
 	DLPrintf("unstableEntries() print log: ")
 	for _, e := range l.entries {
 		DLPrintf("[T=%d, I=%d]  ", e.Term, e.Index)
@@ -118,7 +151,7 @@ func (l *RaftLog) unstableEntries() []pb.Entry {
 		return l.allEntries()
 	}
 
-	// fmt.Printf("baseidx=%d, l.stabled=%d\n", baseidx, l.stabled)
+	// fmt.Printf("baseidx=%d, l.stabled=%d, len = %d\n", baseidx, l.stabled, len(l.entries))
 
 	// 不包括 stable
 	return l.entries[l.stabled+1-baseidx:]
@@ -134,10 +167,14 @@ func (l *RaftLog) nextEnts() (ents []pb.Entry) {
 	}
 	// baseidx-- // 此时为占位符索引
 
-	// fmt.Printf("applied = %d, committed = %d, baseid=%d\n", l.applied, l.committed, baseidx)
+	SnapPrintf("nextEnts: 当前参数 applied = %d, committed = %d, baseid=%d\n", l.applied, l.committed, baseidx)
+	if l.pendingSnapshot != nil {
+		SnapPrintf("nextEnts: 有 snapshot 还未完全应用\n")
+		baseidx = l.pendingSnapshot.Metadata.Index + 1
+	}
 	apply := l.applied + 1 - baseidx
 	commit := l.committed + 1 - baseidx
-	// fmt.Printf("apply = %d, commit = %d, entries len=%d\n", apply, commit, len(l.entries))
+	SnapPrintf("nextEnts: 计算后索引 apply = %d, commit = %d, entries len=%d\n", apply, commit, len(l.entries))
 	return l.entries[apply:commit]
 }
 
@@ -145,6 +182,9 @@ func (l *RaftLog) nextEnts() (ents []pb.Entry) {
 func (l *RaftLog) LastIndex() uint64 {
 	// Your Code Here (2A).
 	baseidx, err := l.storage.FirstIndex()
+	if l.pendingSnapshot != nil {
+		baseidx = l.pendingSnapshot.Metadata.Index + 1 // 哨兵 + 1
+	}
 	if err != nil {
 		return 0
 	}
@@ -160,13 +200,20 @@ func (l *RaftLog) Term(i uint64) (uint64, error) {
 	if err != nil {
 		return 0, ErrUnavailable
 	}
+
+	if l.pendingSnapshot != nil {
+		baseidx = l.pendingSnapshot.Metadata.Index + 1 // 哨兵 + 1
+	}
 	// baseidx-- // 哨兵所在索引
 	if i > l.LastIndex() || i < baseidx-1 {
 		return 0, ErrSnapOutOfDate
 	}
 
 	if i == baseidx-1 {
-		return l.storage.Term(i)
+		if l.pendingSnapshot != nil {
+			return l.pendingSnapshot.Metadata.Term, nil
+		}
+		return l.storage.Term(i) // 查哨兵的
 	}
 
 	return l.entries[i-baseidx].Term, nil

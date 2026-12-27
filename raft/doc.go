@@ -249,6 +249,7 @@ import "fmt"
 const Debug = true
 const DebugElection = false
 const DebugLog = false
+const DebugSnap = false
 const DebugRaw = false
 
 func DEPrintf(format string, a ...interface{}) {
@@ -266,6 +267,12 @@ func DLPrintf(format string, a ...interface{}) {
 
 func DRPrintf(format string, a ...interface{}) {
 	if Debug && DebugRaw {
+		fmt.Printf("\x1b[36m"+format+"\x1b[0m", a...)
+	}
+}
+
+func SnapPrintf(format string, a ...interface{}) {
+	if Debug && DebugSnap {
 		fmt.Printf("\x1b[36m"+format+"\x1b[0m", a...)
 	}
 }

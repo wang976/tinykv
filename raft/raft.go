@@ -217,7 +217,7 @@ func newRaft(c *Config) *Raft {
 // sendAppend 向指定节点发送追加日志的 RPC，其中包含新条目（如果有）
 // 和当前已提交索引。如果发送了消息，则返回 true。
 func (r *Raft) sendAppend(to uint64) bool {
-	DLPrintf("-> sendAppend 给 %d 发生追加日志\n", to)
+	SnapPrintf("-> sendAppend 给 %d 发送追加日志\n", to)
 	// Your Code Here (2A).
 	msg := pb.Message{
 		MsgType: pb.MessageType_MsgAppend,
@@ -226,9 +226,21 @@ func (r *Raft) sendAppend(to uint64) bool {
 		Term:    r.Term,
 	}
 
+	// index 是正确的, 但 r.RaftLog.entries 中不是全部元素
+	baseidx, _ := r.RaftLog.storage.FirstIndex()
+
+	if r.RaftLog.pendingSnapshot != nil {
+		baseidx = r.RaftLog.pendingSnapshot.Metadata.Index + 1
+	}
+
 	// DLPrintf("begin sendAppend 1\n")
 	// 添加需要发送的日志
 	msg.Index = r.Prs[to].Next - 1 // prevLogIndex: 新日志前面哪个日志条目的索引
+	if msg.Index < baseidx-1 {
+		SnapPrintf("追加日志不行, 改为给 %d 发送快照\n", to)
+		return r.sendSnapshot(to)
+
+	}
 	// msg.LogTerm = r.RaftLog.entries[msg.Index].Term // prevLogTerm:  新日志前面哪个日志条目的任期
 	term, err := r.RaftLog.Term(msg.Index) // prevLogTerm:  新日志前面哪个日志条目的任期
 	if err != nil {
@@ -240,7 +252,7 @@ func (r *Raft) sendAppend(to uint64) bool {
 	// DLPrintf("begin sendAppend 2\n")
 
 	// index 是正确的, 但 r.RaftLog.entries 中不是全部元素
-	baseidx, _ := r.RaftLog.storage.FirstIndex()
+	// baseidx, _ := r.RaftLog.storage.FirstIndex()
 	// for i, _ := range r.RaftLog.entries[r.Prs[to].Next-baseidx:] {
 	// 	msg.Entries = append(msg.Entries, &ety)  // 会重复使用同一个 ety 变量
 	// }
@@ -253,6 +265,27 @@ func (r *Raft) sendAppend(to uint64) bool {
 	DLPrintf("-> sendAppend %d 向 %d 发送追加日志信息 len = %d\n", r.id, to, len(msg.Entries))
 	r.msgs = append(r.msgs, msg)
 	return true
+}
+
+func (r *Raft) sendSnapshot(to uint64) bool {
+	msg := pb.Message{
+		MsgType: pb.MessageType_MsgSnapshot,
+		To:      to,
+		From:    r.id,
+		Term:    r.Term,
+	}
+
+	snap, err := r.RaftLog.storage.Snapshot()
+	if err != nil {
+		return false
+	}
+
+	// r.Prs[to].Next = snap.Metadata.Index + 1  // 修改为复用追加日志回复
+
+	msg.Snapshot = &snap
+
+	r.msgs = append(r.msgs, msg)
+	return false
 }
 
 // sendHeartbeat 向指定节点发送心跳 RPC。
@@ -502,6 +535,11 @@ func (r *Raft) Step(m pb.Message) error {
 
 			r.msgs = append(r.msgs, msg)
 		}
+
+		// 处理 snapshot 消息
+		if m.MsgType == pb.MessageType_MsgSnapshot {
+			r.handleSnapshot(m)
+		}
 	case StateCandidate:
 
 		// 候选者也要处理自身超时
@@ -537,6 +575,11 @@ func (r *Raft) Step(m pb.Message) error {
 		// 候选者处理日志追加
 		if m.MsgType == pb.MessageType_MsgAppend {
 			r.handleAppendEntries(m)
+		}
+
+		// 处理 snapshot 消息
+		if m.MsgType == pb.MessageType_MsgSnapshot {
+			r.handleSnapshot(m)
 		}
 	case StateLeader:
 		// 领导者发送心跳.
@@ -800,12 +843,18 @@ func (r *Raft) handleAppendResponse(m pb.Message) {
 	} else {
 		DLPrintf("AppendResponse: %d 追加日志成功, m.Index = %d\n", m.From, m.Index)
 		// 同意, 推进对应 Prs 信息
-		// fix: 防止同一任期旧的响应直接降低 Match
+		// fix: 防止同一任期旧的响应直接降低 Match.  add: snapshot 也走此路径
 		r.Prs[m.From].Match = max(r.Prs[m.From].Match, m.Index)
 		r.Prs[m.From].Next = r.Prs[m.From].Match + 1
 
 		// 重算 commit, 根据 Prs.Next 推进
 		r.pushCommitted()
+	}
+}
+
+func (r *Raft) handleSnapshotResponse(m pb.Message) {
+	if m.Snapshot != nil {
+		r.Prs[m.From].Next = m.Index + 1
 	}
 }
 
@@ -1132,6 +1181,72 @@ func (r *Raft) handleRequestVoteResponse(m pb.Message) {
 // handleSnapshot 处理 Snapshot RPC 请求。
 func (r *Raft) handleSnapshot(m pb.Message) {
 	// Your Code Here (2C).
+	// doc: 仅从消息中的 eraftpb.SnapshotMetadata 恢复 Raft 内部状态，例如任期、提交索引和成员信息等.
+	// if m.Term < r.Term {
+	// 	return
+	// }
+
+	if m.Term > r.Term {
+		// r.Term = m.Term
+		// r.Vote = 0
+		// 只有 leader 才会发送此消息类型
+		r.becomeFollower(m.Term, m.From)
+	}
+
+	snap := m.Snapshot
+	meta := snap.Metadata
+
+	index, err := r.RaftLog.storage.FirstIndex()
+	if err != nil {
+		return
+	}
+
+	if index > meta.Index {
+		return
+	}
+
+	SnapPrintf("handleSnapshot: 节点 %d 开始处理 snapshot\n", r.id)
+	// 添加到 RaftLog 中以供 Ready() 流程中使用.
+	r.RaftLog.pendingSnapshot = m.Snapshot
+
+	// 恢复 Raft 内部状态, 包括 任期、提交索引 和 成员信息
+	r.RaftLog.committed = max(r.RaftLog.committed, meta.Index)
+	r.RaftLog.applied = max(r.RaftLog.applied, meta.Index)
+
+	// 清理旧日志
+	SnapPrintf("节点 %d 清理旧日志, 调用 maybecompact\n", r.id)
+	r.RaftLog.maybeCompact()
+	r.RaftLog.stabled = max(r.RaftLog.stabled, m.Index)
+
+	SnapPrintf("日志状态: committed = %d, applied = %d, stabled = %d\n", r.RaftLog.committed, r.RaftLog.applied, r.RaftLog.stabled)
+
+	prs := make(map[uint64]*Progress)
+	for _, p := range meta.ConfState.Nodes {
+		prs[p] = &Progress{0, 1}
+	}
+
+	r.Prs = prs
+
+	// 回复. 复用
+	msg := pb.Message{
+		MsgType: pb.MessageType_MsgAppendResponse,
+		To:      m.From,
+		From:    r.id,
+		Term:    r.Term,
+	}
+
+	// resnap := pb.Snapshot{
+	// 	Metadata: &pb.SnapshotMetadata{
+	// 		Index: meta.Index,
+	// 	},
+	// }
+
+	// msg.Snapshot = &resnap
+
+	msg.Index = meta.Index
+	msg.Reject = false
+
+	r.msgs = append(r.msgs, msg)
 }
 
 // addNode 向 raft 组中添加一个新节点。

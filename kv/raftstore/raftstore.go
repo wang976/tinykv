@@ -94,7 +94,7 @@ type GlobalContext struct {
 	trans                Transport
 	schedulerTaskSender  chan<- worker.Task
 	regionTaskSender     chan<- worker.Task
-	raftLogGCTaskSender  chan<- worker.Task
+	raftLogGCTaskSender  chan<- worker.Task // 异步执行实际的日志删除工作
 	splitCheckTaskSender chan<- worker.Task
 	schedulerClient      scheduler_client.Client
 	tickDriverSender     chan uint64

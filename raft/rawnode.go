@@ -162,6 +162,7 @@ func (rn *RawNode) Step(m pb.Message) error {
 
 // Ready 返回当前 RawNode 在调用时刻的状态。
 func (rn *RawNode) Ready() Ready {
+	SnapPrintf("返回 ready 以便接下来执行流程\n")
 	// Your Code Here (2A).
 	softstate := &SoftState{
 		Lead:      rn.Raft.Lead,
@@ -188,13 +189,18 @@ func (rn *RawNode) Ready() Ready {
 		hardstate = pb.HardState{}
 	}
 
-	// 没有 snapshot 和 message
 	ready := Ready{
 		SoftState:        softstate,
 		HardState:        hardstate,
 		Entries:          rn.Raft.RaftLog.unstableEntries(),
 		CommittedEntries: rn.Raft.RaftLog.nextEnts(),
 		Messages:         rn.Raft.msgs,
+	}
+
+	// 添加 snapshot
+	snap := rn.Raft.RaftLog.pendingSnapshot
+	if snap != nil {
+		ready.Snapshot = *snap
 	}
 
 	DRPrintf("Ready: Entries = %d , ComEntries = %d\n", ready.Entries, ready.CommittedEntries)
@@ -273,6 +279,11 @@ func (rn *RawNode) Advance(rd Ready) {
 	if hard != (HardState{}) {
 		rn.hardstate = hard
 	}
+
+	rn.Raft.RaftLog.maybeCompact()
+	rn.Raft.RaftLog.pendingSnapshot = nil // 日志已经处理, 清空
+
+	SnapPrintf("一轮 ready 已完成\n")
 }
 
 // GetProgress 在本节点是领导者时，返回本节点及其他节点的 Progress。
