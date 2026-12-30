@@ -1196,27 +1196,46 @@ func (r *Raft) handleSnapshot(m pb.Message) {
 	snap := m.Snapshot
 	meta := snap.Metadata
 
-	index, err := r.RaftLog.storage.FirstIndex()
-	if err != nil {
-		return
+	// index, err := r.RaftLog.storage.FirstIndex()
+	// if err != nil {
+	// 	return
+	// }
+
+	// 回复. 复用
+	msg := pb.Message{
+		MsgType: pb.MessageType_MsgAppendResponse,
+		To:      m.From,
+		From:    r.id,
+		Term:    r.Term,
 	}
 
-	if index > meta.Index {
+	if meta.Index <= r.RaftLog.committed { // P1: 保证重复收到快照时仍能确认复制进度
+		// 保持幂等, 回复
+		msg.Reject = false
+		msg.Index = r.RaftLog.committed // 需要考虑旧leader日志没有此节点新的情形
+
+		r.msgs = append(r.msgs, msg)
 		return
 	}
 
 	SnapPrintf("handleSnapshot: 节点 %d 开始处理 snapshot\n", r.id)
 	// 添加到 RaftLog 中以供 Ready() 流程中使用.
-	r.RaftLog.pendingSnapshot = m.Snapshot
+	term, _ := r.RaftLog.Term(meta.Index)
+	if term != meta.Term {
+		// 后缀丢弃: 清空索引
+		r.RaftLog.entries = r.RaftLog.entries[:0]
+		r.RaftLog.stabled = meta.Index
+	}
+	r.RaftLog.pendingSnapshot = m.Snapshot // P1: 避免过期快照回滚已经应用的状态机
 
 	// 恢复 Raft 内部状态, 包括 任期、提交索引 和 成员信息
 	r.RaftLog.committed = max(r.RaftLog.committed, meta.Index)
 	r.RaftLog.applied = max(r.RaftLog.applied, meta.Index)
 
-	// 清理旧日志
+	// 清理旧日志.  P1: 区分快照恢复与普通日志压缩的后缀保留条件
 	SnapPrintf("节点 %d 清理旧日志, 调用 maybecompact\n", r.id)
 	r.RaftLog.maybeCompact()
-	r.RaftLog.stabled = max(r.RaftLog.stabled, m.Index)
+	r.RaftLog.stabled = max(r.RaftLog.stabled, meta.Index)
 
 	SnapPrintf("日志状态: committed = %d, applied = %d, stabled = %d\n", r.RaftLog.committed, r.RaftLog.applied, r.RaftLog.stabled)
 
@@ -1226,14 +1245,6 @@ func (r *Raft) handleSnapshot(m pb.Message) {
 	}
 
 	r.Prs = prs
-
-	// 回复. 复用
-	msg := pb.Message{
-		MsgType: pb.MessageType_MsgAppendResponse,
-		To:      m.From,
-		From:    r.id,
-		Term:    r.Term,
-	}
 
 	// resnap := pb.Snapshot{
 	// 	Metadata: &pb.SnapshotMetadata{

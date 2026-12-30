@@ -250,6 +250,11 @@ func (rn *RawNode) HasReady() bool {
 func (rn *RawNode) Advance(rd Ready) {
 	DRPrintf("advance: \n")
 	// Your Code Here (2A).
+	// 感觉用不到, 这是 RaftLog 中的状态, 在 handleSnapshot 就应该保证正确.
+	// if rn.Raft.RaftLog.pendingSnapshot != nil {
+	// 	meta := rn.Raft.RaftLog.pendingSnapshot.Metadata
+	// 	rn.Raft.RaftLog.stabled = max(meta.Index, rn.Raft.RaftLog.stabled)
+	// }
 	if len(rd.Entries) != 0 {
 		rn.Raft.RaftLog.stabled = rd.Entries[len(rd.Entries)-1].Index
 	}

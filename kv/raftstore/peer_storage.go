@@ -348,34 +348,29 @@ func (ps *PeerStorage) ApplySnapshot(snapshot *eraftpb.Snapshot, kvWB *engine_ut
 		PrevRegion: ps.region,
 	}
 
+	// 同 raft 层, 判断是否保留后缀. 注: 此时已经有 pendingSnapshot
+	term, _ := ps.Term(snapshot.Metadata.Index)
+	if term != snapshot.Metadata.Term {
+		// 后缀丢弃, 清空索引, stabled 回退则 Last* 也回退
+		ps.raftState.LastIndex = snapshot.Metadata.Index
+		ps.raftState.LastTerm = snapshot.Metadata.Term
+	}
+
+	if snapshot.Metadata.Index > ps.raftState.HardState.Commit {
+		ps.raftState.HardState.Commit = snapshot.Metadata.Index
+	}
+
 	// 更新 PeerStorage 中的 raftState、applyState 等状态.
-	ps.raftState.LastIndex = snapshot.Metadata.Index
-	ps.raftState.LastTerm = snapshot.Metadata.Term
+	// snapshot 可能是涵盖当前所有日志, 也能是只包含部分日志, 若后续日志已经持久化, 则不能直接赋值
+	if snapshot.Metadata.Index > ps.raftState.LastIndex {
+		ps.raftState.LastIndex = snapshot.Metadata.Index
+		ps.raftState.LastTerm = snapshot.Metadata.Term
+	}
 
 	ps.applyState.AppliedIndex = snapshot.Metadata.Index
 
 	ps.applyState.TruncatedState.Index = snapshot.Metadata.Index
 	ps.applyState.TruncatedState.Term = snapshot.Metadata.Term
-	// 将上述状态持久化.
-	// 写入 raftlocalstate 到 raft
-	key := meta.RaftStateKey(ps.region.Id)
-	raftWB.SetMeta(key, ps.raftState)
-	err := raftWB.WriteToDB(ps.Engines.Raft)
-	if err != nil {
-		return nil, err
-	}
-
-	// 将 applyState 写入 kvdb
-	key = meta.ApplyStateKey(ps.region.Id)
-	kvWB.SetMeta(key, ps.applyState)
-	err = kvWB.WriteToDB(ps.Engines.Kv)
-	if err != nil {
-		return nil, err
-	}
-
-	// 并调用 ps.clearMeta 和 ps.clearExtraData 清理过期数据。
-	ps.clearMeta(kvWB, raftWB)
-	ps.clearExtraData(ps.region)
 
 	// 通过 ps.regionSched 向 Region worker 提交 RegionTaskApply 任务.
 	// sz := len(snapData.Data)
@@ -394,8 +389,30 @@ func (ps *PeerStorage) ApplySnapshot(snapshot *eraftpb.Snapshot, kvWB *engine_ut
 	res := <-done // 阻塞等待完成.
 
 	if !res {
+		return nil, &util.ErrRegionNotFound{}
+	}
+
+	// 将上述状态持久化.  fix: 在任务执行完成后写入.
+	// 写入 raftlocalstate 到 raft.
+	key := meta.RaftStateKey(ps.region.Id)
+	raftWB.SetMeta(key, ps.raftState)
+	err := raftWB.WriteToDB(ps.Engines.Raft)
+	if err != nil {
 		return nil, err
 	}
+
+	// 将 applyState 写入 kvdb.  // P1-6: 避免在快照数据安装完成前持久化已应用状态
+	key = meta.ApplyStateKey(ps.region.Id)
+	kvWB.SetMeta(key, ps.applyState)
+	err = kvWB.WriteToDB(ps.Engines.Kv)
+	if err != nil {
+		return nil, err
+	}
+
+	// 并调用 ps.clearMeta 和 ps.clearExtraData 清理过期数据。
+	// ps.clearMeta(kvWB, raftWB)
+	ClearMeta(ps.Engines, kvWB, raftWB, ps.region.Id, ps.applyState.TruncatedState.Index)
+	ps.clearExtraData(snapData.Region)
 
 	ps.region = snapData.Region
 	applysnapresult.Region = ps.region
@@ -421,15 +438,20 @@ func (ps *PeerStorage) SaveReadyState(ready *raft.Ready) (*ApplySnapResult, erro
 
 	var kvwb engine_util.WriteBatch
 	var raftwb engine_util.WriteBatch // 后续还要使用
-	// 处理 snapshot
-	if len(ready.Snapshot.Data) > 0 {
-		applysnapresult, _ = ps.ApplySnapshot(&ready.Snapshot, &kvwb, &raftwb)
-		SnapPrintf("applysnapshot over. ready.Entries len = %d\n", len(ready.Entries))
-	}
 
-	// 查看 hardstate 是否有更新
+	// 查看 hardstate 是否有更新.
+	// fix: 解决崩溃一致, committed 必须先于 applied 之前持久化
 	if !(ready.HardState.Commit == 0 && ready.HardState.Term == 0 && ready.HardState.Vote == 0) {
 		ps.raftState.HardState = &ready.HardState
+	}
+
+	// 处理 snapshot
+	if len(ready.Snapshot.Data) > 0 {
+		applysnapresult, err := ps.ApplySnapshot(&ready.Snapshot, &kvwb, &raftwb)
+		if err != nil {
+			return applysnapresult, err
+		}
+		SnapPrintf("applysnapshot over. ready.Entries len = %d\n", len(ready.Entries))
 	}
 
 	// 写入 Entry 到 badger

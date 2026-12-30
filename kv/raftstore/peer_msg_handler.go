@@ -130,12 +130,25 @@ func (d *peerMsgHandler) HandleRaftReady() {
 		// 处理 CompactLogRequest
 		if request.AdminRequest != nil && request.AdminRequest.CmdType == raft_cmdpb.AdminCmdType_CompactLog {
 			// doc: CompactLogRequest 修改的是元数据，即更新位于 RaftApplyState 中的 RaftTruncatedState
-			compactIndex := request.AdminRequest.CompactLog.CompactIndex
-			d.peer.peerStorage.applyState.TruncatedState.Index = compactIndex
-			d.peer.peerStorage.applyState.TruncatedState.Term = request.AdminRequest.CompactLog.CompactTerm
+			compact := request.AdminRequest.CompactLog // P1-5: 保持日志截断索引单调递增
+			truncatedstate := d.peerStorage.applyState.TruncatedState
+			index := truncatedstate.Index
+			if compact.CompactIndex > index {
+				index = compact.CompactIndex
+				d.peer.peerStorage.applyState.TruncatedState.Index = index
+				d.peer.peerStorage.applyState.TruncatedState.Term = request.AdminRequest.CompactLog.CompactTerm
+			}
 
-			// 再通过 ScheduleCompactLog 向 raftlog-gc worker 调度一个任务
-			d.ScheduleCompactLog(compactIndex)
+			// 先状态持久化再调度
+			key := meta.ApplyStateKey(d.regionId)
+			kvwb.SetMeta(key, d.peerStorage.applyState)
+			err = kvwb.WriteToDB(d.peerStorage.Engines.Kv)
+			if err != nil {
+				return
+			}
+
+			// 再通过 ScheduleCompactLog 向 raftlog-gc worker 调度一个任务.  P1-7: 保证日志物理删除不会早于截断状态持久化
+			d.ScheduleCompactLog(index)
 		}
 
 		// 更新 applystate
