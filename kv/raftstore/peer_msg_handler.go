@@ -14,6 +14,7 @@ import (
 	"github.com/pingcap-incubator/tinykv/kv/raftstore/util"
 	"github.com/pingcap-incubator/tinykv/kv/util/engine_util"
 	"github.com/pingcap-incubator/tinykv/log"
+	"github.com/pingcap-incubator/tinykv/proto/pkg/eraftpb"
 	"github.com/pingcap-incubator/tinykv/proto/pkg/metapb"
 	"github.com/pingcap-incubator/tinykv/proto/pkg/raft_cmdpb"
 	rspb "github.com/pingcap-incubator/tinykv/proto/pkg/raft_serverpb"
@@ -89,66 +90,75 @@ func (d *peerMsgHandler) HandleRaftReady() {
 
 	// 写入 kvdb
 	for _, ety := range ready.CommittedEntries {
-		var request raft_cmdpb.RaftCmdRequest
-		err = proto.Unmarshal(ety.Data, &request)
+		if ety.EntryType == eraftpb.EntryType_EntryConfChange {
+			var cc eraftpb.ConfChange
+			err = proto.Unmarshal(ety.Data, &cc)
 
-		var kvwb engine_util.WriteBatch
-
-		reps := newCmdResp()
-		var Txn *badger.Txn
-		for _, req := range request.Requests {
-			response := raft_cmdpb.Response{}
-			switch req.CmdType {
-			case raft_cmdpb.CmdType_Get:
-				// 处理查询操作
-				val, _ := engine_util.GetCF(d.peerStorage.Engines.Kv, req.Get.Cf, req.Get.Key)
-				response.CmdType = raft_cmdpb.CmdType_Get
-				response.Get = &raft_cmdpb.GetResponse{
-					Value: val,
-				}
-				// response.Get.Value = val
-			case raft_cmdpb.CmdType_Put:
-				// 处理插入操作
-				kvwb.SetCF(req.Put.Cf, req.Put.Key, req.Put.Value)
-				response.CmdType = raft_cmdpb.CmdType_Put
-			case raft_cmdpb.CmdType_Delete:
-				// 处理删除操作
-				kvwb.DeleteCF(req.Delete.Cf, req.Delete.Key)
-				response.CmdType = raft_cmdpb.CmdType_Delete
-			case raft_cmdpb.CmdType_Snap:
-				// 处理压缩操作. 生成 badger 只读事务作为快照点. 最多一个.
-				response.CmdType = raft_cmdpb.CmdType_Snap
-				Txn = d.peerStorage.Engines.Kv.NewTransaction(false)
-				response.Snap = &raft_cmdpb.SnapResponse{
-					Region: d.Region(),
-				}
-			}
-
-			reps.Responses = append(reps.Responses, &response)
+			d.peer.RaftGroup.ApplyConfChange(cc)
 		}
 
-		// 处理 CompactLogRequest
-		if request.AdminRequest != nil && request.AdminRequest.CmdType == raft_cmdpb.AdminCmdType_CompactLog {
-			// doc: CompactLogRequest 修改的是元数据，即更新位于 RaftApplyState 中的 RaftTruncatedState
-			compact := request.AdminRequest.CompactLog // P1-5: 保持日志截断索引单调递增
-			truncatedstate := d.peerStorage.applyState.TruncatedState
-			index := truncatedstate.Index
-			if compact.CompactIndex > index {
-				index = compact.CompactIndex
-				d.peer.peerStorage.applyState.TruncatedState.Index = index
-				d.peer.peerStorage.applyState.TruncatedState.Term = request.AdminRequest.CompactLog.CompactTerm
+		var kvwb engine_util.WriteBatch
+		var Txn *badger.Txn
+		reps := newCmdResp()
+		if ety.EntryType == eraftpb.EntryType_EntryNormal {
+			var request raft_cmdpb.RaftCmdRequest
+			// 这里的处理没有区分 EntryType 中的两种类型
+			err = proto.Unmarshal(ety.Data, &request)
+
+			for _, req := range request.Requests {
+				response := raft_cmdpb.Response{}
+				switch req.CmdType {
+				case raft_cmdpb.CmdType_Get:
+					// 处理查询操作
+					val, _ := engine_util.GetCF(d.peerStorage.Engines.Kv, req.Get.Cf, req.Get.Key)
+					response.CmdType = raft_cmdpb.CmdType_Get
+					response.Get = &raft_cmdpb.GetResponse{
+						Value: val,
+					}
+					// response.Get.Value = val
+				case raft_cmdpb.CmdType_Put:
+					// 处理插入操作
+					kvwb.SetCF(req.Put.Cf, req.Put.Key, req.Put.Value)
+					response.CmdType = raft_cmdpb.CmdType_Put
+				case raft_cmdpb.CmdType_Delete:
+					// 处理删除操作
+					kvwb.DeleteCF(req.Delete.Cf, req.Delete.Key)
+					response.CmdType = raft_cmdpb.CmdType_Delete
+				case raft_cmdpb.CmdType_Snap:
+					// 处理压缩操作. 生成 badger 只读事务作为快照点. 最多一个.
+					response.CmdType = raft_cmdpb.CmdType_Snap
+					Txn = d.peerStorage.Engines.Kv.NewTransaction(false)
+					response.Snap = &raft_cmdpb.SnapResponse{
+						Region: d.Region(),
+					}
+				}
+
+				reps.Responses = append(reps.Responses, &response)
 			}
 
-			// 先状态持久化再调度
-			key := meta.ApplyStateKey(d.regionId)
-			kvwb.SetMeta(key, d.peerStorage.applyState)
-			err = kvwb.WriteToDB(d.peerStorage.Engines.Kv)
-			if err != nil {
-				return
-			}
+			// 处理 CompactLogRequest
+			if request.AdminRequest != nil && request.AdminRequest.CmdType == raft_cmdpb.AdminCmdType_CompactLog {
+				// doc: CompactLogRequest 修改的是元数据，即更新位于 RaftApplyState 中的 RaftTruncatedState
+				compact := request.AdminRequest.CompactLog // P1-5: 保持日志截断索引单调递增
+				truncatedstate := d.peerStorage.applyState.TruncatedState
+				index := truncatedstate.Index
+				if compact.CompactIndex > index {
+					index = compact.CompactIndex
+					d.peer.peerStorage.applyState.TruncatedState.Index = index
+					d.peer.peerStorage.applyState.TruncatedState.Term = request.AdminRequest.CompactLog.CompactTerm
+				}
 
-			// 再通过 ScheduleCompactLog 向 raftlog-gc worker 调度一个任务.  P1-7: 保证日志物理删除不会早于截断状态持久化
-			d.ScheduleCompactLog(index)
+				// 先状态持久化再调度
+				key := meta.ApplyStateKey(d.regionId)
+				kvwb.SetMeta(key, d.peerStorage.applyState)
+				err = kvwb.WriteToDB(d.peerStorage.Engines.Kv)
+				if err != nil {
+					return
+				}
+
+				// 再通过 ScheduleCompactLog 向 raftlog-gc worker 调度一个任务.  P1-7: 保证日志物理删除不会早于截断状态持久化
+				d.ScheduleCompactLog(index)
+			}
 		}
 
 		// 更新 applystate

@@ -500,6 +500,11 @@ func (r *Raft) Step(m pb.Message) error {
 	case StateFollower:
 		// 处理自身选举超时.
 		if m.MsgType == pb.MessageType_MsgHup {
+			// 检查自身是否在集群中
+			_, ok := r.Prs[r.id]
+			if !ok {
+				return nil // 也可创建一个新类型
+			}
 			r.becomeCandidate()
 			// 产生发送其他节点的 MsgRequestVote
 			for to := range r.Prs {
@@ -539,6 +544,26 @@ func (r *Raft) Step(m pb.Message) error {
 		// 处理 snapshot 消息
 		if m.MsgType == pb.MessageType_MsgSnapshot {
 			r.handleSnapshot(m)
+		}
+
+		// 跟随者收到 领导权转移 消息: 转发给 leader
+		if m.MsgType == pb.MessageType_MsgTransferLeader {
+			msg := pb.Message{
+				MsgType: m.MsgType,
+				To:      r.Lead,
+				From:    m.From,
+			}
+
+			r.msgs = append(r.msgs, msg)
+		}
+
+		// 跟随者处理领导者发送的领导权转移
+		if m.MsgType == pb.MessageType_MsgTimeoutNow {
+			// 在本地通过 MsgHup 发起选举
+			msg := pb.Message{
+				MsgType: pb.MessageType_MsgHup,
+			}
+			r.Step(msg)
 		}
 	case StateCandidate:
 
@@ -620,7 +645,7 @@ func (r *Raft) Step(m pb.Message) error {
 		}
 
 		// 领导者处理上层的命令日志
-		if m.MsgType == pb.MessageType_MsgPropose {
+		if m.MsgType == pb.MessageType_MsgPropose && r.leadTransferee == 0 {
 			DLPrintf("=====处理上层请求 %d Leader 追加日志长度为 %d======\n", r.id, len(m.Entries))
 			// 首先加入自己的日志中
 			for i := 0; i < len(m.Entries); i++ {
@@ -647,8 +672,44 @@ func (r *Raft) Step(m pb.Message) error {
 				}
 			}
 		}
+
+		// 领导者处理上层的 领导权转移 命令. 也可能来自于其他节点
+		if m.MsgType == pb.MessageType_MsgTransferLeader {
+			// 构造 Message 时使用的是 {From: transferee}
+			r.leadTransferee = m.From
+			// 领导者暂停接受新的 MsgPropose. 注意将 leadTransferee 值清空.
+			r.handleTransferLeader(m)
+		}
 	}
 	return nil
+}
+
+// 处理领导权转移
+func (r *Raft) handleTransferLeader(m pb.Message) {
+	// 检查节点是否存在
+	p, ok := r.Prs[m.From]
+	if !ok {
+		return
+	}
+	// 检查日志进度
+	if p.Match < r.RaftLog.LastIndex() {
+		// 需要补齐日志
+		TransPrintf("TransferLeader: 需要补齐日志\n")
+		r.sendAppend(r.leadTransferee)
+		// time.Sleep(1000 * time.Millisecond)
+		r.msgs = append(r.msgs, m) // 下一次判断
+		return
+	}
+
+	TransPrintf("TransferLeader: 让 %d 触发选举\n", m.From)
+	// 触发选举
+	msg := pb.Message{
+		MsgType: pb.MessageType_MsgTimeoutNow,
+		To:      m.From,
+		From:    r.id,
+	}
+
+	r.msgs = append(r.msgs, msg)
 }
 
 // handleAppendEntries 处理 AppendEntries RPC 请求。
@@ -1263,9 +1324,21 @@ func (r *Raft) handleSnapshot(m pb.Message) {
 // addNode 向 raft 组中添加一个新节点。
 func (r *Raft) addNode(id uint64) {
 	// Your Code Here (3A).
+	// 维护 prs
+
+	TransPrintf("add节点 %d\n", id)
+
+	np := Progress{}
+	np.Match = 0
+	np.Next = r.RaftLog.LastIndex()
+
+	r.Prs[id] = &np
 }
 
 // removeNode 从 raft 组中移除一个节点。
 func (r *Raft) removeNode(id uint64) {
 	// Your Code Here (3A).
+	TransPrintf("remove节点 %d\n", id)
+	delete(r.Prs, id)
+	r.pushCommitted()
 }

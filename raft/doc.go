@@ -251,6 +251,7 @@ const DebugElection = false
 const DebugLog = false
 const DebugSnap = false
 const DebugRaw = false
+const DebugTransLeader = false
 
 func DEPrintf(format string, a ...interface{}) {
 	if Debug && DebugElection {
@@ -273,6 +274,12 @@ func DRPrintf(format string, a ...interface{}) {
 
 func SnapPrintf(format string, a ...interface{}) {
 	if Debug && DebugSnap {
+		fmt.Printf("\x1b[36m"+format+"\x1b[0m", a...)
+	}
+}
+
+func TransPrintf(format string, a ...interface{}) {
+	if Debug && DebugTransLeader {
 		fmt.Printf("\x1b[36m"+format+"\x1b[0m", a...)
 	}
 }

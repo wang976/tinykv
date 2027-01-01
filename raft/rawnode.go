@@ -121,11 +121,14 @@ func (rn *RawNode) Propose(data []byte) error {
 
 // ProposeConfChange 提议变更集群配置。
 func (rn *RawNode) ProposeConfChange(cc pb.ConfChange) error {
+	// 将 pb.ConfChange 序列化为字节数组
 	data, err := cc.Marshal()
 	if err != nil {
 		return err
 	}
+	// 构造类型为 EntryConfChange 的日志条目.  EntryType 只有两种
 	ent := pb.Entry{EntryType: pb.EntryType_EntryConfChange, Data: data}
+	// 通过 MsgPropose 将其提交给 Raft 模块处理
 	return rn.Raft.Step(pb.Message{
 		MsgType: pb.MessageType_MsgPropose,
 		Entries: []*pb.Entry{&ent},
