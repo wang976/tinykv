@@ -150,6 +150,9 @@ type Raft struct {
 	// （用于 3A 的领导权转移。）
 	leadTransferee uint64
 
+	transferElapsed int
+	transferTimeout int
+
 	// 同一时刻最多只能有一个待应用的配置变更（已在日志中，但尚未应用）。
 	// 这一限制通过 PendingConfIndex 实现：如果存在待应用的配置变更，
 	// 该字段的值会被设为大于或等于最新待应用配置变更的日志索引。
@@ -198,6 +201,13 @@ func newRaft(c *Config) *Raft {
 		}
 	}
 
+	pendingconfindex := uint64(0)
+	for _, e := range raftlog.entries {
+		if e.EntryType == pb.EntryType_EntryConfChange {
+			pendingconfindex = e.Index
+		}
+	}
+
 	return &Raft{
 		id:               c.ID,
 		Term:             hardstate.Term,
@@ -211,6 +221,8 @@ func newRaft(c *Config) *Raft {
 		electionTick:     c.ElectionTick,
 		heartbeatElapsed: 0,
 		electionElapsed:  0,
+		transferTimeout:  100,
+		PendingConfIndex: pendingconfindex,
 	}
 }
 
@@ -337,6 +349,14 @@ func (r *Raft) tick() {
 			r.heartbeatElapsed = 0
 			r.Step(msg)
 		}
+		// 为转移命令添加超时处理
+		if r.leadTransferee != 0 {
+			r.transferElapsed++
+			if r.transferElapsed > r.transferTimeout {
+				r.leadTransferee = 0
+				r.transferElapsed = 0 // 其他 abort 也要置0
+			}
+		}
 	} else {
 		r.electionElapsed++ // 选举计时已经经过的 tick 数
 
@@ -379,6 +399,9 @@ func (r *Raft) becomeFollower(term uint64, lead uint64) {
 		r.Term = term
 		r.Vote = None
 	}
+	// 正常领导权转移路径
+	r.leadTransferee = 0
+	r.transferElapsed = 0
 	r.Lead = lead
 }
 
@@ -466,6 +489,13 @@ func (r *Raft) becomeLeader() {
 			r.Prs[id] = &np
 		}
 
+	}
+
+	// 继承 pending
+	for _, e := range r.RaftLog.entries {
+		if e.EntryType == pb.EntryType_EntryConfChange {
+			r.PendingConfIndex = e.Index
+		}
 	}
 
 	DLPrintf("初始化 %d 的 RaftLog.commited = %d\n", r.id, r.RaftLog.committed)
@@ -647,10 +677,35 @@ func (r *Raft) Step(m pb.Message) error {
 		// 领导者处理上层的命令日志
 		if m.MsgType == pb.MessageType_MsgPropose && r.leadTransferee == 0 {
 			DLPrintf("=====处理上层请求 %d Leader 追加日志长度为 %d======\n", r.id, len(m.Entries))
+
+			cc_count := 0
+			for _, e := range m.Entries {
+				if e.EntryType == pb.EntryType_EntryConfChange {
+					cc_count++
+				}
+			}
+
+			if cc_count > 1 {
+				// 全部拒绝
+				return errors.New("too many cce")
+			}
+
+			if cc_count == 1 && r.PendingConfIndex > r.RaftLog.applied {
+				return errors.New("already had pendingconfindex and not apllied")
+			}
+
+			// if cc_count == 1 {
+			// 	r.PendingConfIndex = r.RaftLog.LastIndex() + 1 // 在日志中, 位置不定
+			// }
+
+			// 此时, cc_count 为 1 或 0, 且能安全加入
 			// 首先加入自己的日志中
 			for i := 0; i < len(m.Entries); i++ {
-				e := m.Entries[0]
+				e := m.Entries[i]
 				e.Index = r.RaftLog.LastIndex() + 1
+				if e.EntryType == pb.EntryType_EntryConfChange {
+					r.PendingConfIndex = e.Index
+				}
 				e.Term = r.Term
 
 				r.RaftLog.entries = append(r.RaftLog.entries, *e)
@@ -675,6 +730,13 @@ func (r *Raft) Step(m pb.Message) error {
 
 		// 领导者处理上层的 领导权转移 命令. 也可能来自于其他节点
 		if m.MsgType == pb.MessageType_MsgTransferLeader {
+			// 校验目标
+			_, ok := r.Prs[m.From]
+			if !ok || m.From == r.id {
+				r.leadTransferee = 0
+				r.electionElapsed = 0
+				return nil
+			}
 			// 构造 Message 时使用的是 {From: transferee}
 			r.leadTransferee = m.From
 			// 领导者暂停接受新的 MsgPropose. 注意将 leadTransferee 值清空.
@@ -693,14 +755,15 @@ func (r *Raft) handleTransferLeader(m pb.Message) {
 	}
 	// 检查日志进度
 	if p.Match < r.RaftLog.LastIndex() {
-		// 需要补齐日志
+		// 需要补齐日志, 走发送日志分支, 在 Response 中增加相应判断逻辑
 		TransPrintf("TransferLeader: 需要补齐日志\n")
 		r.sendAppend(r.leadTransferee)
 		// time.Sleep(1000 * time.Millisecond)
-		r.msgs = append(r.msgs, m) // 下一次判断
+		// r.msgs = append(r.msgs, m) // 下一次判断
 		return
 	}
 
+	// 直接发送逻辑
 	TransPrintf("TransferLeader: 让 %d 触发选举\n", m.From)
 	// 触发选举
 	msg := pb.Message{
@@ -869,6 +932,13 @@ func (r *Raft) handleAppendEntries(m pb.Message) {
 }
 
 func (r *Raft) handleAppendResponse(m pb.Message) {
+	// 判断该节点是否被移除
+	_, ok := r.Prs[m.From]
+	if !ok {
+		// 已被移除, 忽略整条消息
+		return
+	}
+
 	if m.Term > r.Term {
 		r.becomeFollower(m.Term, 0)
 		return
@@ -907,6 +977,24 @@ func (r *Raft) handleAppendResponse(m pb.Message) {
 		// fix: 防止同一任期旧的响应直接降低 Match.  add: snapshot 也走此路径
 		r.Prs[m.From].Match = max(r.Prs[m.From].Match, m.Index)
 		r.Prs[m.From].Next = r.Prs[m.From].Match + 1
+
+		// 判断是否发送 MsgTimeoutNow.  注: 只针对 leadTransferee 节点
+		if r.leadTransferee != 0 && m.From == r.leadTransferee {
+			p, ok := r.Prs[m.From]
+			if !ok {
+				return
+			}
+			// 检查日志进度
+			if p.Match == r.RaftLog.LastIndex() {
+				msg := pb.Message{
+					MsgType: pb.MessageType_MsgTimeoutNow,
+					To:      r.leadTransferee,
+					From:    r.id,
+				}
+				r.msgs = append(r.msgs, msg)
+			}
+
+		}
 
 		// 重算 commit, 根据 Prs.Next 推进
 		r.pushCommitted()
@@ -1010,6 +1098,13 @@ func (r *Raft) handleHeartbeat(m pb.Message) {
 }
 
 func (r *Raft) handleHeartbeatResponse(m pb.Message) {
+	// 判断该节点是否被移除
+	_, ok := r.Prs[m.From]
+	if !ok {
+		// 已被移除, 忽略整条消息
+		return
+	}
+
 	DLPrintf("%d 处理 %d 的心跳回复", r.id, m.From)
 	if m.Term > r.Term {
 		r.becomeFollower(m.Term, 0)
@@ -1047,6 +1142,14 @@ func (r *Raft) handleRequestVote(m pb.Message) {
 	DLPrintf("\n")
 
 	DLPrintf("m.Index = %d, 投票情况为 T=%d(Vote=%d)\n", m.Index, r.Term, r.Vote)
+
+	// 判断该节点是否被移除
+	_, ok := r.Prs[m.From]
+	if !ok {
+		// 已被移除, 忽略整条消息
+		return
+	}
+
 	msg := pb.Message{
 		MsgType: pb.MessageType_MsgRequestVoteResponse,
 		To:      m.From,
@@ -1328,6 +1431,10 @@ func (r *Raft) addNode(id uint64) {
 
 	TransPrintf("add节点 %d\n", id)
 
+	if id == r.id {
+		return
+	}
+
 	np := Progress{}
 	np.Match = 0
 	np.Next = r.RaftLog.LastIndex()
@@ -1340,5 +1447,18 @@ func (r *Raft) removeNode(id uint64) {
 	// Your Code Here (3A).
 	TransPrintf("remove节点 %d\n", id)
 	delete(r.Prs, id)
+	if r.id == id {
+		r.leadTransferee = 0
+		r.transferElapsed = 0
+		if r.State == StateLeader {
+			r.becomeFollower(r.Term, 0)
+		}
+	}
+
+	// 若移除的是将要转移领导权的节点, 可立刻重置
+	if id == r.leadTransferee {
+		r.leadTransferee = 0
+		r.transferElapsed = 0
+	}
 	r.pushCommitted()
 }
